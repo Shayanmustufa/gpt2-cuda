@@ -1,0 +1,55 @@
+// Owner: Saad Hussain (F6) — integrates the kernels of F3/F4/F5
+// GPT-2 forward pass on the GPU. Weights, activations and (from Phase 5) the KV cache live in device memory;
+// the host only launches kernels.
+//
+// PHASE 4 STATUS: the complete forward pass runs on the GPU (attention = F5 kernels, using the device KV cache).
+// step()/generation (decode loop, GPU sampling) arrives in Phase 5.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "engine/backend.h"
+#include "kernels/matmul.h"
+#include "loader/device_weights.h"
+
+namespace gpt2 {
+
+struct GpuOptions {
+    kernels::MatmulImpl matmul = kernels::MatmulImpl::Naive;
+};
+
+class GpuModel final : public InferenceBackend {
+public:
+    GpuModel(const std::string& weights_path, const GpuOptions& opt);
+    ~GpuModel() override;
+    GpuModel(const GpuModel&) = delete;
+    GpuModel& operator=(const GpuModel&) = delete;
+
+    const ModelConfig& config() const override { return w_.cfg; }
+    std::string name() const override;
+    void reset() override { pos_ = 0; }
+    int step(const int* ids, int T, const SamplingParams& sp, float u) override;
+    void dump_forward(const int* ids, int T, Dumper& dumper) override;
+
+    const DeviceWeights& weights() const { return w_; }
+
+private:
+    // Forward over T tokens (host ids). all_logits: device buffer [T, V] or nullptr (last position only).
+    void forward(const int* ids, int T, Dumper* dumper, float* d_all_logits);
+    void linear(float* out, const float* in, const float* W, const float* bias, int M, int K, int N);
+    void dump(Dumper* dumper, const std::string& name, const float* d_ptr, int rows, int cols);
+
+    DeviceWeights w_;
+    GpuOptions opt_;
+    int pos_ = 0;  // tokens already in the KV cache
+
+    // device activations, sized for T = n_ctx
+    int* d_ids_ = nullptr;
+    float *d_x_ = nullptr, *d_ln_ = nullptr, *d_qkv_ = nullptr, *d_att_ = nullptr, *d_proj_ = nullptr,
+          *d_fc_ = nullptr, *d_logits_ = nullptr;
+    // KV cache [n_layer][n_head][n_ctx][head_dim] (decision D3) and attention score scratch [n_head][n_ctx][n_ctx]
+    float *d_k_cache_ = nullptr, *d_v_cache_ = nullptr, *d_scores_ = nullptr;
+};
+
+}  // namespace gpt2
