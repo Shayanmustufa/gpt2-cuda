@@ -11,7 +11,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done
 | 2 | 2 | F8 CPU serial full model (+KV cache, generation), F9 verification harness | Shayan, Farhan | ✅ |
 | 3 | 3 | F3 naive GEMM + GEMV, F4 kernels, transpose; **short-term milestone** | Saad, Shayan | ✅ |
 | 4 | 4 | F5 attention + softmax; full GPU forward verified | Saad | ✅ |
-| 5 | 5 | F6 KV cache + prefill/decode, F7 sampling, CLI → end-to-end generation | Saad, Shayan | ⬜ |
+| 5 | 5 | F6 KV cache + prefill/decode, F7 sampling, CLI → end-to-end generation | Saad, Shayan | ✅ |
 | 6 | 6 | Optimization I: tiled GEMM, better GEMV, warp-shuffle reductions, cuBLAS switch; F8 OpenMP | Saad, Shayan | ⬜ |
 | 7 | 7 | Profiling (Nsight) + Optimization II: fusion, fused attention; stretch: CUDA Graphs, FP16 | All | ⬜ |
 | 8 | 8 | Benchmarks vs CPU / PyTorch; scaling across sizes; plots | All | ⬜ |

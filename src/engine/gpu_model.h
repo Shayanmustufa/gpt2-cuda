@@ -2,8 +2,8 @@
 // GPT-2 forward pass on the GPU. Weights, activations and (from Phase 5) the KV cache live in device memory;
 // the host only launches kernels.
 //
-// PHASE 4 STATUS: the complete forward pass runs on the GPU (attention = F5 kernels, using the device KV cache).
-// step()/generation (decode loop, GPU sampling) arrives in Phase 5.
+// The complete forward pass runs on the GPU (F3/F4/F5 kernels). step() = forward + GPU sampling (F7);
+// the KV cache makes each decode step process only the newest token (F6).
 #pragma once
 
 #include <string>
@@ -50,6 +50,7 @@ private:
           *d_fc_ = nullptr, *d_logits_ = nullptr;
     // KV cache [n_layer][n_head][n_ctx][head_dim] (decision D3) and attention score scratch [n_head][n_ctx][n_ctx]
     float *d_k_cache_ = nullptr, *d_v_cache_ = nullptr, *d_scores_ = nullptr;
+    int* d_token_ = nullptr;  // sampled token id
 };
 
 }  // namespace gpt2

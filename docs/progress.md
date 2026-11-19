@@ -11,7 +11,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done · ⚠️ blocked
 | 2 | F8 CPU serial model + F9 verification harness | ✅ | 2026-11-17 |
 | 3 | F3 naive GEMM/GEMV + F4 kernels (short-term milestone) | ✅ | 2026-11-19 |
 | 4 | F5 attention + full GPU forward | ✅ | 2026-11-19 |
-| 5 | F6 KV cache + generation, F7 sampling, CLI | ⬜ | |
+| 5 | F6 KV cache + generation, F7 sampling, CLI | ✅ | 2026-11-19 |
 | 6 | Optimization I + OpenMP | ⬜ | |
 | 7 | Profiling + Optimization II | ⬜ | |
 | 8 | Benchmarks & scaling | ⬜ | |
@@ -146,3 +146,33 @@ The attention kernels already take `pos0` + the cache, so the Phase-5 decode pat
 - Fixed: nvcc warning #221 — MSVC's `INFINITY` macro is an overflowing constant for nvcc → use `CUDART_INF_F` / `std::numeric_limits`.
 
 Disk (measured): `verify/ref` 3.6 GB + `verify/out` 4.4 GB (CPU + GPU dumps), git-ignored, on D:. Safe to delete; regenerate with `verify/dump_reference.py` / `check_layers.py`.
+
+**Git:** Phases 0–4 committed as `a6b429e` on `main` (initial commit, 69 files; repo-local identity "Shayan Mustafa").
+
+### 2026-11-19 — Phase 5 complete (F6 KV cache + generation, F7 GPU sampling, gpt2.exe CLI)
+**Files**
+| File | Owner | Purpose |
+|---|---|---|
+| `src/kernels/sampling.{h,cu}` | Shayan F7 | `argmax_kernel` (greedy) and `sample_kernel` (temperature + top-k) — single 1024-thread block over the vocabulary. **Exact radix select** (8 passes × 8 bits on 64-bit rank keys) for top-k; block max; per-thread contiguous chunks + **Hillis-Steele prefix scan** (double) for the inverse CDF in ascending id order (D11) |
+| `src/engine/gpu_model.{h,cu}` | Saad F6 | `step()` = forward (prefill: GEMM path, decode: T=1 → GEMV path + attention over the cache) → GPU sampling → 4-byte copy of the token id (the only per-token device→host transfer) |
+| `src/apps/cli_runner.h` | Saad F6 | shared CLI flow for `gpt2.exe` and `gpt2_cpu.exe` (D12) |
+| `src/apps/gpt2_main.cpp` → `gpt2.exe` | Saad F6 | full GPU CLI: streaming UTF-8 text, stats, `--json`, `--dump` |
+| `tests/test_sampling.cu` → `test_sampling.exe` | Farhan F9 | GPU sampler vs CPU sampler on identical logits |
+| `verify/check_sampling.py` | Farhan F9 | sampled sequences GPU exe vs CPU exe with the same seed |
+
+**Acceptance results**
+- **Greedy GPU generation vs HF: 20/20 token-identical** (Small, Medium, Large, XL × 5 prompts × 64 tokens). Smallest top-2 logit gap seen: 1.36e-3 (Large/"facts") — still matched.
+- **Sampler kernel vs CPU sampler on identical logits: 3,200/3,200 identical** (greedy, T ∈ {0.7, 0.8, 1, 1.5, 2}, top-k ∈ {1, 5, 40, 1000, V, full}, every 4th trial with massive exact ties).
+- **End-to-end sampled sequences GPU vs CPU (Small, 64 tok):** top-k 40: **15/15 identical**. Full vocab: 8/15 identical; all 7 divergences are CDF-boundary flips to a neighbouring token id (|Δid| = 1–3) caused by ~1e-4 logit differences → documented as D10, not a bug.
+- Context limit (Q21) on GPU: 1000-token prompt + 64 → 24 tokens + warning; 1-token prompt + 1023 new tokens fills the full 1024-token context.
+- CPU regression after the CLI refactor: greedy still 5/5 identical to HF.
+
+**First GPU performance numbers (all-naive kernels; 253-token prompt, 128 greedy tokens, warm, median decode step)**
+| Model | Prefill | Decode | vs CPU serial (decode / prefill) |
+|---|---|---|---|
+| Small | 34.4 ms (7,344 tok/s) | 5.01 ms/tok (**199.8 tok/s**) | 7.3× / 33× |
+| Medium | 112.2 ms (2,255 tok/s) | 12.10 ms/tok (**82.7 tok/s**) | 7.5× / 42× |
+| Large | 251.1 ms (1,008 tok/s) | 21.94 ms/tok (**45.6 tok/s**) | — |
+| XL | 495.9 ms (510 tok/s) | 36.39 ms/tok (**27.5 tok/s**) | — |
+
+Decode for Small (5.0 ms/tok) vs the bandwidth ceiling: one decode step reads ≈ 0.52 GB (transformer weights 0.34 GB + transposed LM head 0.15 GB + KV cache ≈ 0.03 GB at ~380 positions; `wte`/`wpe` only one row each) → ≈ 1.7 ms/tok at the measured 302 GB/s. The naive engine therefore reaches **≈ 35% of achievable bandwidth**. This is the main target for Phase 6.

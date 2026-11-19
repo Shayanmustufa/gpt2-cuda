@@ -7,6 +7,7 @@
 #include "kernels/attention.h"
 #include "kernels/elementwise.h"
 #include "kernels/layernorm.h"
+#include "kernels/sampling.h"
 
 namespace gpt2 {
 
@@ -22,6 +23,7 @@ GpuModel::GpuModel(const std::string& weights_path, const GpuOptions& opt)
     CUDA_CHECK(cudaMalloc(&d_proj_, C * d * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_fc_, C * 4 * d * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_logits_, static_cast<size_t>(c.vocab_size) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_token_, sizeof(int)));
     const size_t cache = static_cast<size_t>(c.n_layer) * C * d;  // = L * H * n_ctx * head_dim
     CUDA_CHECK(cudaMalloc(&d_k_cache_, cache * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_v_cache_, cache * sizeof(float)));
@@ -32,7 +34,7 @@ GpuModel::~GpuModel() {
     for (void* p : {static_cast<void*>(d_ids_), static_cast<void*>(d_x_), static_cast<void*>(d_ln_),
                     static_cast<void*>(d_qkv_), static_cast<void*>(d_att_), static_cast<void*>(d_proj_),
                     static_cast<void*>(d_fc_), static_cast<void*>(d_logits_), static_cast<void*>(d_k_cache_),
-                    static_cast<void*>(d_v_cache_), static_cast<void*>(d_scores_)})
+                    static_cast<void*>(d_v_cache_), static_cast<void*>(d_scores_), static_cast<void*>(d_token_)})
         cudaFree(p);
 }
 
@@ -101,12 +103,18 @@ void GpuModel::forward(const int* ids, int T, Dumper* dumper, float* d_all_logit
         kernels::layernorm(d_ln_, d_x_ + static_cast<size_t>(T - 1) * d, p.lnf_w, p.lnf_b, 1, d, c.ln_eps);
         linear(d_logits_, d_ln_, w_.d_wte_t, nullptr, 1, d, V);
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
+    if (dumper) CUDA_CHECK(cudaDeviceSynchronize());  // generation syncs on the sampled-token copy instead
     pos_ += T;
 }
 
-int GpuModel::step(const int*, int, const SamplingParams&, float) {
-    throw std::runtime_error("GPU generation (KV cache + sampling) arrives in Phase 5; use --dump for now");
+// One generation step (F6): T > 1 = prefill of the prompt (GEMM path), T == 1 = decode (GEMV path).
+// Everything stays on the GPU except the ids going in and the single sampled token id coming out.
+int GpuModel::step(const int* ids, int T, const SamplingParams& sp, float u) {
+    forward(ids, T, nullptr, nullptr);
+    kernels::sample(d_logits_, w_.cfg.vocab_size, sp, u, d_token_);
+    int token = -1;
+    CUDA_CHECK(cudaMemcpy(&token, d_token_, sizeof(int), cudaMemcpyDeviceToHost));  // also the sync point
+    return token;
 }
 
 void GpuModel::dump_forward(const int* ids, int T, Dumper& dumper) {
