@@ -26,7 +26,7 @@ struct CliArgs {
     int threads = 0;               // OpenMP threads (0 = default)
     bool quiet = false;            // don't stream text
     bool json = false;             // print one machine-readable JSON line with results
-    std::string matmul = "naive";  // GPU only (Phase 3+)
+    std::string matmul = "tiled_reg";  // GPU only: naive | tiled | tiled_reg | cublas
 };
 
 inline void print_usage(const char* exe) {
@@ -43,7 +43,7 @@ inline void print_usage(const char* exe) {
         "  --ignore-eot           keep generating after <|endoftext|>\n"
         "  --dump DIR             dump every intermediate tensor of one forward pass (verification)\n"
         "  --threads N            OpenMP threads (OpenMP build only)\n"
-        "  --matmul naive|tiled|cublas   (GPU build only)\n"
+        "  --matmul naive|tiled|tiled_reg|cublas   GPU matmul/GEMV kernels (default tiled_reg)\n"
         "  --quiet                don't print generated text\n"
         "  --json                 print a JSON result line\n", exe);
 }

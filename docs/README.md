@@ -12,7 +12,7 @@ chat is not. Update them when a fact changes.
 | [05-plan.md](05-plan.md) | Architecture, file formats, kernel roadmap, verification + benchmark strategy | **Approved 2026-11-17** |
 | [06-phases.md](06-phases.md) | Phase breakdown with acceptance criteria | **Approved 2026-11-17** |
 | [progress.md](progress.md) | **Live implementation progress** — phase status + dated log | Current |
-| 07-results-log.md | Measured results per optimization / benchmark (created in Phase 6) | Not started |
+| [07-results-log.md](07-results-log.md) | Measured performance: kernel micro-benchmarks, end-to-end GPU, OpenMP scaling | Current (Phase 6) |
 
 **Project root:** `D:\PDC_PROJECT` (moved from `C:\Users\23K-0924\PDC_PROJECT` on 2026-11-17).
 

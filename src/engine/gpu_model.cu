@@ -28,6 +28,21 @@ GpuModel::GpuModel(const std::string& weights_path, const GpuOptions& opt)
     CUDA_CHECK(cudaMalloc(&d_k_cache_, cache * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_v_cache_, cache * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_scores_, kernels::attention_scratch_floats(c.n_head, c.n_ctx, 0) * sizeof(float)));
+    warmup();
+}
+
+// One-time costs must not land inside the first measured prefill: CUDA 12 loads each kernel lazily on its first
+// launch, and cuBLAS creates its handle/workspace on the first call. Run both code paths once (T = 2 -> GEMM path,
+// then T = 1 -> GEMV path + attention over the cache + sampling), then clear the cache.
+void GpuModel::warmup() {
+    const int ids[2] = {464, 2068};
+    SamplingParams greedy;
+    greedy.greedy = true;
+    step(ids, 2, greedy, 0.0f);
+    step(ids, 1, greedy, 0.0f);
+    SamplingParams sampled;  // also load the top-k sampling kernel
+    step(ids, 1, sampled, 0.5f);
+    reset();
 }
 
 GpuModel::~GpuModel() {

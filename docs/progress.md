@@ -12,7 +12,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done · ⚠️ blocked
 | 3 | F3 naive GEMM/GEMV + F4 kernels (short-term milestone) | ✅ | 2026-11-19 |
 | 4 | F5 attention + full GPU forward | ✅ | 2026-11-19 |
 | 5 | F6 KV cache + generation, F7 sampling, CLI | ✅ | 2026-11-19 |
-| 6 | Optimization I + OpenMP | ⬜ | |
+| 6 | Optimization I + OpenMP | ✅ | 2026-11-19 |
 | 7 | Profiling + Optimization II | ⬜ | |
 | 8 | Benchmarks & scaling | ⬜ | |
 | 9 | Report & demo | ⬜ | |
@@ -175,4 +175,42 @@ Disk (measured): `verify/ref` 3.6 GB + `verify/out` 4.4 GB (CPU + GPU dumps), gi
 | Large | 251.1 ms (1,008 tok/s) | 21.94 ms/tok (**45.6 tok/s**) | — |
 | XL | 495.9 ms (510 tok/s) | 36.39 ms/tok (**27.5 tok/s**) | — |
 
+**Git:** Phase 5 committed as `cbd0837`.
+
 Decode for Small (5.0 ms/tok) vs the bandwidth ceiling: one decode step reads ≈ 0.52 GB (transformer weights 0.34 GB + transposed LM head 0.15 GB + KV cache ≈ 0.03 GB at ~380 positions; `wte`/`wpe` only one row each) → ≈ 1.7 ms/tok at the measured 302 GB/s. The naive engine therefore reaches **≈ 35% of achievable bandwidth**. This is the main target for Phase 6.
+
+### 2026-11-19 — Phase 6 complete (Optimization I + OpenMP baseline)
+Full numbers and analysis: **`docs/07-results-log.md` (Phase 6 section)**; raw data in `bench/results/`.
+
+**Files**
+| File | Owner | Purpose |
+|---|---|---|
+| `src/kernels/matmul.{h,cu}` | Saad F3 | + `matmul_tiled` (32×32 shared-memory tiles, PMPP), `matmul_tiled_reg` (64×64 block, 4×4 register tile/thread, conflict-free strided mapping), `gemv_splitk` (grid = column tiles × K slices, 8 warps, `float4` loads, fixed-order reduction → deterministic), cuBLAS `Sgemm`/`Sgemv` reference (row-major via the transpose identity, no TF32); dispatcher per implementation |
+| `src/kernels/block_reduce.cuh` | Shayan F4 / Saad F5 | + warp-shuffle `block_sum_warp`/`block_max_warp`; tree versions kept; compile-time selection |
+| `src/kernels/layernorm.{h,cu}` | Shayan F4 | + warp version: row cached in dynamic shared memory + shuffle reductions (`ReduceImpl` parameter) |
+| `src/kernels/attention.{h,cu}` | Saad F5 | softmax templated on tree/warp reductions |
+| `src/engine/gpu_model.{h,cu}` | Saad F6 | default `tiled_reg` (D13); `warmup()` (D14) |
+| `src/cpu/cpu_ops.cpp` | Shayan F8 | task bodies in non-inlined helpers (D15), adaptive decode tiles, dynamic matmul schedule |
+| CMake `gpt2_cpu_omp.exe` | Shayan F8 | same sources + `/openmp:llvm` |
+| `bench/bench_kernels.cu` → `bench_kernels.exe` | all F10 | kernel micro-benchmarks (D16) |
+| `bench/bench_common.py`, `bench/e2e_gpu.py`, `bench/omp_scaling.py` | all F10 / Shayan F8 | end-to-end GPU per implementation; OpenMP thread scaling |
+| `docs/07-results-log.md` | all | measured results |
+
+**Acceptance results**
+- **Unit tests 124/124 pass:** GEMM naive/tiled/tiled_reg/cuBLAS × 9 shapes (incl. 65×67×129 just over tile sizes; outputs NaN-pre-filled to catch unwritten elements), GEMV naive/split-K/cuBLAS × 8 shapes (incl. K < 8 warps), LayerNorm and attention with both reduction variants.
+- **End-to-end:** greedy vs HF token-identical for `tiled`, `tiled_reg`, `cublas` on Small (5 prompts each) and for the default `tiled_reg` on Medium, Large, XL (15/15). Layer-by-layer vs PyTorch (default): Small 5/5, Medium 5/5 (worst ratio 0.448).
+- **CPU:** serial and OpenMP builds both greedy-identical to HF and pass all layers; the error ratios are identical across both builds (same per-element summation order).
+
+**Headline numbers (Small, 253-token prompt)** — decode tok/s: CPU serial 32.6 → OpenMP 73.2 (6 thr) → GPU naive 205 → **GPU tiled_reg 319** (cuBLAS 333). Prefill tok/s: 240 → 1,890 (28 thr) → 7,893 → **14,276** (cuBLAS 29,625).
+GPU decode gain vs Phase 5: +37 to +55% across sizes; XL decode now at 82% of measured DRAM bandwidth.
+
+**Problems found + fixed during the phase**
+1. Benchmark artifact: cache-hot GEMV "reached" 1.2 TB/s (weights fit in the 40 MB L2) → rotating ≥ 160 MB weight copies (D16).
+2. Fresh-process first prefill included lazy kernel loading + cuBLAS init → `GpuModel::warmup()` (D14).
+3. OpenMP build 4.8× slower than serial at 1 thread: MSVC doesn't vectorize inside outlined OpenMP regions → helper functions (D15), verified with `/Qvec-report:2`.
+4. My NB=32 decode-tile change slowed serial decode by 40% (36.6 → 51.1 ms) → adaptive tiles; serial decode is now 30.6 ms (better than Phase 2).
+5. A PowerShell text replace re-encoded two Python scripts (em-dash mojibake + BOM) → repaired with Python; use Python for scripted edits of UTF-8 files.
+
+**Experiment (no change kept for decode):** `schedule(dynamic,1)` for matmul to balance P/E cores did not improve decode past 8 threads (19–20 ms either way) → decode is bandwidth + fork/join bound (~40 GB/s CPU ceiling), not imbalance-bound. Kept for its small prefill gain at 8 threads (5.6× → 6.3×).
+
+**Open items carried to Phase 7:** naive attention QKᵀ/P·V kernels (≈ 25% of Small decode time, 4.7 ms for a 1024-token prefill), narrow-N GEMM occupancy (fc-proj / attn-proj at 19–26% of cuBLAS), ~170 kernel launches per decoded token.

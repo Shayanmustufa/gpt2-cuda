@@ -16,7 +16,7 @@
 namespace gpt2 {
 
 struct GpuOptions {
-    kernels::MatmulImpl matmul = kernels::MatmulImpl::Naive;
+    kernels::MatmulImpl matmul = kernels::MatmulImpl::TiledReg;
 };
 
 class GpuModel final : public InferenceBackend {
@@ -39,6 +39,7 @@ private:
     void forward(const int* ids, int T, Dumper* dumper, float* d_all_logits);
     void linear(float* out, const float* in, const float* W, const float* bias, int M, int K, int N);
     void dump(Dumper* dumper, const std::string& name, const float* d_ptr, int rows, int cols);
+    void warmup();  // loads all kernels / cuBLAS once so the first timed step is steady-state
 
     DeviceWeights w_;
     GpuOptions opt_;

@@ -73,13 +73,26 @@ add_library(gpt2_kernels STATIC
   src/kernels/elementwise.cu    # Shayan F4
   src/kernels/layernorm.cu      # Shayan F4
   src/kernels/sampling.cu)      # Shayan F7  (Phase 5)
-target_link_libraries(gpt2_kernels PUBLIC CUDA::cudart)
+target_link_libraries(gpt2_kernels PUBLIC CUDA::cudart CUDA::cublas)  # cuBLAS = reference backend only (Q15)
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels PRIVATE gpt2_kernels gpt2_cpu_serial)
 
 add_executable(test_sampling tests/test_sampling.cu)
 target_link_libraries(test_sampling PRIVATE gpt2_kernels gpt2_cpu_serial)
+
+# ---------------------------------------------------------------- Phase 6: benchmarks + OpenMP baseline (F8)
+add_executable(bench_kernels bench/bench_kernels.cu)
+target_link_libraries(bench_kernels PRIVATE gpt2_kernels)
+
+# OpenMP CPU baseline: the SAME sources as gpt2_cpu_serial, compiled with /openmp:llvm (decision Q24).
+add_library(gpt2_cpu_omp_lib STATIC ${CPU_MODEL_SOURCES})
+target_compile_options(gpt2_cpu_omp_lib PRIVATE /openmp:llvm)
+target_link_libraries(gpt2_cpu_omp_lib PUBLIC gpt2_engine)
+
+add_executable(gpt2_cpu_omp src/apps/gpt2_cpu_main.cpp)
+target_compile_options(gpt2_cpu_omp PRIVATE /openmp:llvm)
+target_link_libraries(gpt2_cpu_omp PRIVATE gpt2_cpu_omp_lib)
 
 # GPU engine (Saad F6): the whole forward pass on the GPU (Phase 4: no CPU code involved any more).
 add_library(gpt2_gpu_engine STATIC src/engine/gpu_model.cu)

@@ -125,11 +125,17 @@ void test_layernorm() {
         std::vector<float> ref(x.size());
         cpu::layernorm(ref.data(), x.data(), w.data(), b.data(), T, d, 1e-5f);
         DevBuf<float> dx(x), dw(w), dbias(b), out(x.size());
-        kernels::layernorm(out.p, dx.p, dw.p, dbias.p, T, d, 1e-5f);
-        check("layernorm T=" + std::to_string(T) + " d=" + std::to_string(d) + " (outlier channels)", out.host(), ref,
-              kRdAtol, kRdRtol);
+        for (auto impl : {kernels::ReduceImpl::Tree, kernels::ReduceImpl::Warp}) {
+            kernels::layernorm(out.p, dx.p, dw.p, dbias.p, T, d, 1e-5f, 0, impl);
+            check(std::string("layernorm[") + (impl == kernels::ReduceImpl::Warp ? "warp" : "tree") + "] T=" +
+                      std::to_string(T) + " d=" + std::to_string(d),
+                  out.host(), ref, kRdAtol, kRdRtol);
+        }
     }
 }
+
+const kernels::MatmulImpl kAllImpls[] = {kernels::MatmulImpl::Naive, kernels::MatmulImpl::Tiled,
+                                         kernels::MatmulImpl::TiledReg, kernels::MatmulImpl::Cublas};
 
 void test_matmul() {
     struct Shape { int M, K, N; const char* what; };
@@ -138,35 +144,42 @@ void test_matmul() {
         {64, 768, 3072, "fc (Small)"},         {64, 3072, 768, "fc proj (Small)"},
         {8, 768, 50257, "LM head (Small)"},    {16, 1600, 4800, "qkv proj (XL)"},
         {17, 100, 33, "odd sizes"},            {2, 5, 1, "tiny"},
+        {65, 67, 129, "just over tile sizes"},
     };
     for (const auto& s : shapes) {
         auto A = random_vec(static_cast<size_t>(s.M) * s.K), B = random_vec(static_cast<size_t>(s.K) * s.N);
         std::vector<float> ref(static_cast<size_t>(s.M) * s.N);
         cpu::matmul(ref.data(), A.data(), B.data(), nullptr, s.M, s.K, s.N);
         DevBuf<float> dA(A), dB(B), dC(ref.size());
-        kernels::matmul_naive(dA.p, dB.p, dC.p, s.M, s.K, s.N);
-        char name[96];
-        std::snprintf(name, sizeof name, "matmul_naive %dx%dx%d %s", s.M, s.K, s.N, s.what);
-        check(name, dC.host(), ref, kRdAtol, kRdRtol);
+        for (auto impl : kAllImpls) {
+            CUDA_CHECK(cudaMemset(dC.p, 0xFF, dC.n * sizeof(float)));  // NaN-fill: catches unwritten outputs
+            kernels::matmul(dA.p, dB.p, dC.p, s.M, s.K, s.N, impl);
+            char name[96];
+            std::snprintf(name, sizeof name, "gemm[%s] %dx%dx%d %s", kernels::to_string(impl), s.M, s.K, s.N, s.what);
+            check(name, dC.host(), ref, kRdAtol, kRdRtol);
+        }
     }
 }
 
 void test_gemv() {
     struct Shape { int K, N; const char* what; };
-    const Shape shapes[] = {{768, 2304, "qkv (Small)"}, {3072, 768, "fc proj (Small)"},
-                            {768, 50257, "LM head (Small)"}, {1600, 6400, "fc (XL)"}, {100, 33, "odd"}};
+    const Shape shapes[] = {{768, 2304, "qkv (Small)"},      {3072, 768, "fc proj (Small)"},
+                            {768, 768, "attn proj (Small)"}, {768, 50257, "LM head (Small)"},
+                            {1600, 6400, "fc (XL)"},         {6400, 1600, "fc proj (XL)"},
+                            {100, 33, "odd"},                {7, 4, "K < warps"}};
     for (const auto& s : shapes) {
         auto x = random_vec(s.K), W = random_vec(static_cast<size_t>(s.K) * s.N);
         std::vector<float> ref(s.N);
         cpu::matmul(ref.data(), x.data(), W.data(), nullptr, 1, s.K, s.N);
-        DevBuf<float> dx(x), dW(W), dy(s.N), dy2(s.N);
-        kernels::gemv_naive(dx.p, dW.p, dy.p, s.K, s.N);
-        char name[96];
-        std::snprintf(name, sizeof name, "gemv_naive %dx%d %s", s.K, s.N, s.what);
-        check(name, dy.host(), ref, kRdAtol, kRdRtol);
-        kernels::matmul(dx.p, dW.p, dy2.p, 1, s.K, s.N, kernels::MatmulImpl::Naive);  // dispatcher: M==1 -> GEMV
-        std::snprintf(name, sizeof name, "  dispatch M=1 -> gemv %dx%d", s.K, s.N);
-        check(name, dy2.host(), ref, kRdAtol, kRdRtol);
+        DevBuf<float> dx(x), dW(W), dy(s.N);
+        for (auto impl : kAllImpls) {  // dispatcher: M == 1 -> naive / split-K / split-K / cuBLAS GEMV
+            CUDA_CHECK(cudaMemset(dy.p, 0xFF, dy.n * sizeof(float)));
+            kernels::matmul(dx.p, dW.p, dy.p, 1, s.K, s.N, impl);
+            char name[96];
+            std::snprintf(name, sizeof name, "gemv[%s] %dx%d %s", impl == kernels::MatmulImpl::Naive ? "naive"
+                          : impl == kernels::MatmulImpl::Cublas ? "cublas" : "splitk", s.K, s.N, s.what);
+            check(name, dy.host(), ref, kRdAtol, kRdRtol);
+        }
     }
 }
 
@@ -195,15 +208,18 @@ void test_attention() {
         cpu::attention(ref.data(), qkv.data(), kc_ref.data(), vc_ref.data(), cpu_scores.data(), c.T, c.pos0, c.H, c.hd,
                        n_ctx);
 
-        DevBuf<float> dqkv(qkv), dkc(kc), dvc(vc), dout(ref.size());
-        DevBuf<float> dscores(kernels::attention_scratch_floats(c.H, c.T, c.pos0));
-        kernels::attention(dout.p, dqkv.p, dkc.p, dvc.p, dscores.p, c.T, c.pos0, c.H, c.hd, n_ctx);
-        char name[96];
-        std::snprintf(name, sizeof name, "attention %s", c.what);
-        check(name, dout.host(), ref, kRdAtol, kRdRtol);
-        // the cache update must be an exact copy
-        check("  k_cache after append", dkc.host(), kc_ref, 0.0, 0.0);
-        check("  v_cache after append", dvc.host(), vc_ref, 0.0, 0.0);
+        for (auto reduce : {kernels::ReduceImpl::Tree, kernels::ReduceImpl::Warp}) {
+            DevBuf<float> dqkv(qkv), dkc(kc), dvc(vc), dout(ref.size());
+            DevBuf<float> dscores(kernels::attention_scratch_floats(c.H, c.T, c.pos0));
+            kernels::attention(dout.p, dqkv.p, dkc.p, dvc.p, dscores.p, c.T, c.pos0, c.H, c.hd, n_ctx, 0, reduce);
+            char name[96];
+            std::snprintf(name, sizeof name, "attention[%s] %s", reduce == kernels::ReduceImpl::Warp ? "warp" : "tree",
+                          c.what);
+            check(name, dout.host(), ref, kRdAtol, kRdRtol);
+            // the cache update must be an exact copy
+            check("  k_cache after append", dkc.host(), kc_ref, 0.0, 0.0);
+            check("  v_cache after append", dvc.host(), vc_ref, 0.0, 0.0);
+        }
     }
 }
 
@@ -215,9 +231,9 @@ int main() {
     test_bias_residual_gelu();
     std::printf("[F4] layernorm\n");
     test_layernorm();
-    std::printf("[F3] matmul (naive GEMM)\n");
+    std::printf("[F3] GEMM: naive / tiled / tiled_reg / cublas\n");
     test_matmul();
-    std::printf("[F3] gemv (naive, decode path)\n");
+    std::printf("[F3] GEMV (decode path, via the M==1 dispatcher): naive / split-K / cublas\n");
     test_gemv();
     std::printf("[F5] attention (unfused: kv_append, scores, causal softmax, P@V)\n");
     test_attention();

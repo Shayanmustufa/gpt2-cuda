@@ -49,7 +49,9 @@ __global__ void attn_scores_kernel(float* __restrict__ S, const float* __restric
 // 3) Row-wise causal softmax, "softmax using parallel reduction" (proposal F5).
 //    One block per row (h, t); the row has pos0 + t + 1 valid entries.
 //    max-reduction -> exp(x - max) -> sum-reduction -> normalize; masked tail set to 0.
+//    WARP = false: shared-memory tree reductions (Phase 4 baseline); true: warp-shuffle reductions (Phase 6).
 constexpr int kSoftmaxBlock = 256;
+template <bool WARP>
 __global__ void softmax_causal_kernel(float* __restrict__ S, int T, int Lk, int pos0) {
     __shared__ float buf[kSoftmaxBlock];
     const int r = blockIdx.x;  // row index = h * T + t
@@ -59,7 +61,7 @@ __global__ void softmax_causal_kernel(float* __restrict__ S, int T, int Lk, int 
 
     float m = -CUDART_INF_F;  // (MSVC's INFINITY macro is an overflowing constant expression for nvcc)
     for (int j = threadIdx.x; j < valid; j += kSoftmaxBlock) m = fmaxf(m, row[j]);
-    m = block_max<kSoftmaxBlock>(m, buf);
+    m = block_max<kSoftmaxBlock, WARP>(m, buf);
 
     float s = 0.0f;
     for (int j = threadIdx.x; j < valid; j += kSoftmaxBlock) {
@@ -67,7 +69,7 @@ __global__ void softmax_causal_kernel(float* __restrict__ S, int T, int Lk, int 
         row[j] = e;
         s += e;
     }
-    s = block_sum<kSoftmaxBlock>(s, buf);
+    s = block_sum<kSoftmaxBlock, WARP>(s, buf);
 
     const float inv = 1.0f / s;
     for (int j = threadIdx.x; j < valid; j += kSoftmaxBlock) row[j] *= inv;
@@ -95,7 +97,7 @@ __global__ void attn_av_kernel(float* __restrict__ out, const float* __restrict_
 }  // namespace
 
 void attention(float* out, const float* qkv, float* k_cache, float* v_cache, float* scores, int T, int pos0,
-               int n_head, int head_dim, int n_ctx, cudaStream_t stream) {
+               int n_head, int head_dim, int n_ctx, cudaStream_t stream, ReduceImpl reduce) {
     const int d = n_head * head_dim;
     const int Lk = pos0 + T;  // keys visible to the last new token
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
@@ -112,7 +114,8 @@ void attention(float* out, const float* qkv, float* k_cache, float* v_cache, flo
         attn_scores_kernel<<<grid, block, 0, stream>>>(scores, qkv, k_cache, T, Lk, pos0, head_dim, n_ctx, d, scale);
         CUDA_CHECK_LAST();
     }
-    softmax_causal_kernel<<<n_head * T, kSoftmaxBlock, 0, stream>>>(scores, T, Lk, pos0);
+    if (reduce == ReduceImpl::Warp) softmax_causal_kernel<true><<<n_head * T, kSoftmaxBlock, 0, stream>>>(scores, T, Lk, pos0);
+    else softmax_causal_kernel<false><<<n_head * T, kSoftmaxBlock, 0, stream>>>(scores, T, Lk, pos0);
     CUDA_CHECK_LAST();
     {
         const dim3 block(32, 8);  // 32 lanes over head_dim, 8 tokens per block
