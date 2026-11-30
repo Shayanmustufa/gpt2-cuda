@@ -13,6 +13,7 @@ Usage:  python verify/check_generation.py --exe build/Release/bin/gpt2_cpu.exe -
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import subprocess
 import sys
@@ -65,10 +66,19 @@ def main() -> None:
 
     model = load_hf_model(a.model, a.device)
     model_path = ROOT / "models" / "bin" / f"gpt2-{a.model}.bin"
-    all_ok = True
+    # All references first, then free the HF model: for XL the two models do not reliably fit side by side
+    # (Windows counts GPU allocations against the system commit limit).
+    refs = []
     for p in load_prompts():
         ids = prompt_ids(p["text"])
-        ref, gaps = hf_greedy(model, ids, a.max_new, a.device)
+        refs.append((p, ids, *hf_greedy(model, ids, a.max_new, a.device)))
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    all_ok = True
+    for p, ids, ref, gaps in refs:
         t0 = time.time()
         ours = run_ours(a.exe, model_path, ids, a.max_new, a.extra)
         dt = time.time() - t0

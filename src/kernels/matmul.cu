@@ -8,6 +8,7 @@
 #include <cublas_v2.h>
 
 #include "common/cuda_check.h"
+#include "kernels/half_util.cuh"
 
 namespace gpt2::kernels {
 
@@ -67,50 +68,75 @@ __global__ void matmul_tiled_kernel(const float* __restrict__ A, const float* __
 // As is stored transposed ([k][m]) and padded (+4) so the coalesced global loads write it with at most 2-way
 // conflicts.
 // =====================================================================================================
-constexpr int kBM = 64, kBN = 64, kBK = 16, kTM = 4, kTN = 4, kRegThreads = 256;
-__global__ void __launch_bounds__(kRegThreads)
-    matmul_tiled_reg_kernel(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int M,
-                            int K, int N) {
-    __shared__ float As[kBK][kBM + 4];
-    __shared__ float Bs[kBK][kBN];
-    const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
-    const int row0 = blockIdx.y * kBM, col0 = blockIdx.x * kBN;
-    float acc[kTM][kTN] = {};
-
-    for (int k0 = 0; k0 < K; k0 += kBK) {
-        // A tile 64x16: consecutive threads read consecutive k of one row (coalesced 64-byte segments)
-        for (int i = tid; i < kBM * kBK; i += kRegThreads) {
-            const int m = i / kBK, k = i % kBK, gr = row0 + m, gk = k0 + k;
-            As[k][m] = (gr < M && gk < K) ? A[static_cast<size_t>(gr) * K + gk] : 0.0f;
+// Fused epilogues (Phase 7): EPI decides what happens to a finished output element (see matmul.h). The arithmetic is the
+// same, in the same order, as the separate bias_add / gelu / residual_add kernels (tested for bit-identity).
+template <Epilogue EPI>
+__device__ __forceinline__ void store(float* C, size_t idx, float v, const float* bias, int n) {
+    if constexpr (EPI == Epilogue::None) {
+        C[idx] = v;
+    } else {
+        v += bias[n];
+        if constexpr (EPI == Epilogue::BiasGelu) {
+            const float c = 0.7978845608028654f;  // sqrt(2 / pi), same expression as gelu_kernel
+            v = 0.5f * v * (1.0f + tanhf(c * (v + 0.044715f * v * v * v)));
         }
-        // B tile 16x64: consecutive threads read consecutive n (coalesced)
-        for (int i = tid; i < kBK * kBN; i += kRegThreads) {
-            const int k = i / kBN, n = i % kBN, gk = k0 + k, gc = col0 + n;
-            Bs[k][n] = (gk < K && gc < N) ? B[static_cast<size_t>(gk) * N + gc] : 0.0f;
+        if constexpr (EPI == Epilogue::BiasResidual) C[idx] += v;
+        else C[idx] = v;
+    }
+}
+
+// tiled_reg : BM=BN=64,  TM=TN=4, one slice (Phase 6)
+// tiled_regk: BM=BN=128, TM=TN=8, K sliced over blockIdx.z (Phase 7). 8x8 outputs per thread = 64 FMAs per 16 shared loads.
+//   Large tiles mean few blocks (fc-proj of Small at T=253: 2x6 = 12 blocks for 48 SMs), so K is cut into slices that run
+//   as independent blocks; a second kernel sums the slices in a fixed order (deterministic) and applies the epilogue.
+constexpr int kBK = 16;
+template <int BM, int BN, int TM, int TN, Epilogue EPI, typename W>
+__global__ void __launch_bounds__((BM / TM) * (BN / TN))
+    matmul_regtile_kernel(const float* __restrict__ A, const W* __restrict__ B, float* __restrict__ C, int M, int K,
+                          int N, const float* __restrict__ bias, int k_chunk, int ldb) {
+    constexpr int GY = BM / TM, GX = BN / TN, kThreads = GX * GY;
+    __shared__ float As[kBK][BM + 4];
+    __shared__ float Bs[kBK][BN];
+    const int tid = threadIdx.x, tx = tid % GX, ty = tid / GX;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    const int k_begin = blockIdx.z * k_chunk, k_end = min(K, k_begin + k_chunk);
+    float* Cz = C + static_cast<size_t>(blockIdx.z) * M * N;  // slice z of the partial buffer (or C itself)
+    float acc[TM][TN] = {};
+
+    for (int k0 = k_begin; k0 < k_end; k0 += kBK) {
+        // A tile BM x 16: consecutive threads read consecutive k of one row (coalesced 64-byte segments)
+        for (int i = tid; i < BM * kBK; i += kThreads) {
+            const int m = i / kBK, k = i % kBK, gr = row0 + m, gk = k0 + k;
+            As[k][m] = (gr < M && gk < k_end) ? A[static_cast<size_t>(gr) * K + gk] : 0.0f;
+        }
+        // B tile 16 x BN: consecutive threads read consecutive n (coalesced)
+        for (int i = tid; i < kBK * BN; i += kThreads) {
+            const int k = i / BN, n = i % BN, gk = k0 + k, gc = col0 + n;
+            Bs[k][n] = (gk < k_end && gc < N) ? to_f(B[static_cast<size_t>(gk) * ldb + gc]) : 0.0f;
         }
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < kBK; ++k) {
-            float a[kTM], b[kTN];
+            float a[TM], b[TN];
 #pragma unroll
-            for (int i = 0; i < kTM; ++i) a[i] = As[k][ty + 16 * i];
+            for (int i = 0; i < TM; ++i) a[i] = As[k][ty + GY * i];
 #pragma unroll
-            for (int j = 0; j < kTN; ++j) b[j] = Bs[k][tx + 16 * j];
+            for (int j = 0; j < TN; ++j) b[j] = Bs[k][tx + GX * j];
 #pragma unroll
-            for (int i = 0; i < kTM; ++i)
+            for (int i = 0; i < TM; ++i)
 #pragma unroll
-                for (int j = 0; j < kTN; ++j) acc[i][j] += a[i] * b[j];
+                for (int j = 0; j < TN; ++j) acc[i][j] += a[i] * b[j];
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < kTM; ++i) {
-        const int r = row0 + ty + 16 * i;
+    for (int i = 0; i < TM; ++i) {
+        const int r = row0 + ty + GY * i;
         if (r >= M) continue;
 #pragma unroll
-        for (int j = 0; j < kTN; ++j) {
-            const int c = col0 + tx + 16 * j;
-            if (c < N) C[static_cast<size_t>(r) * N + c] = acc[i][j];
+        for (int j = 0; j < TN; ++j) {
+            const int c = col0 + tx + GX * j;
+            if (c < N) store<EPI>(Cz, static_cast<size_t>(r) * N + c, acc[i][j], bias, c);
         }
     }
 }
@@ -132,16 +158,16 @@ __global__ void gemv_naive_kernel(const float* __restrict__ x, const float* __re
 // =====================================================================================================
 // GEMV 2 — split-K (decode path)
 // Grid = (column tiles) x (K slices). A block = 8 warps; each warp walks every 8th row of its K slice and each
-// lane owns VEC consecutive columns, so one warp-iteration reads 32*VEC*4 contiguous bytes of W (float4 loads when
-// VEC = 4: 512 B per warp per row). Splitting K multiplies the number of blocks so all 48 SMs stream W at once.
+// lane owns VEC consecutive columns read with one 16-byte load (FP32: VEC = 4, FP16: VEC = 8), so one warp-iteration
+// streams 512 contiguous bytes of W.  ldw = row stride of W (> N when the FP16 LM head is padded). Splitting K multiplies the number of blocks so all 48 SMs stream W at once.
 // The 8 warps' partial sums are combined in shared memory in a FIXED order, and the K slices are summed by a
 // second small kernel in a fixed order => deterministic results (no atomics).
 // =====================================================================================================
 constexpr int kGemvWarps = 8;
-template <int VEC>
+template <int VEC, typename T>
 __global__ void __launch_bounds__(32 * kGemvWarps)
-    gemv_splitk_kernel(const float* __restrict__ x, const float* __restrict__ W, float* __restrict__ out, int K, int N,
-                       int k_chunk) {
+    gemv_splitk_kernel(const float* __restrict__ x, const T* __restrict__ W, float* __restrict__ out, int K, int N,
+                       int k_chunk, int ldw) {
     constexpr int kCols = 32 * VEC;
     __shared__ float part[kGemvWarps][kCols];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -152,13 +178,10 @@ __global__ void __launch_bounds__(32 * kGemvWarps)
     if (n0 < N) {
         for (int k = k_begin + warp; k < k_end; k += kGemvWarps) {
             const float xv = x[k];
-            const float* w = W + static_cast<size_t>(k) * N + n0;
-            if constexpr (VEC == 4) {
-                const float4 v = *reinterpret_cast<const float4*>(w);
-                acc[0] += xv * v.x; acc[1] += xv * v.y; acc[2] += xv * v.z; acc[3] += xv * v.w;
-            } else {
-                acc[0] += xv * w[0];
-            }
+            float v[VEC];
+            load_vec<VEC>(W + static_cast<size_t>(k) * ldw + n0, v);
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) acc[i] += xv * v[i];
         }
     }
 #pragma unroll
@@ -175,16 +198,21 @@ __global__ void __launch_bounds__(32 * kGemvWarps)
     }
 }
 
-__global__ void sum_slices_kernel(const float* __restrict__ partial, float* __restrict__ y, int slices, int N) {
-    const int n = blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= N) return;
-    float s = 0.0f;
-    for (int i = 0; i < slices; ++i) s += partial[static_cast<size_t>(i) * N + n];
-    y[n] = s;
+// y[m, n] = epilogue(sum over K slices), summed in slice order. Shared by split-K GEMV (M = 1) and tiled_regk GEMM.
+template <Epilogue EPI>
+__global__ void sum_slices_kernel(const float* __restrict__ partial, float* __restrict__ y, int slices, int M, int N,
+                                  const float* __restrict__ bias) {
+    const size_t n = static_cast<size_t>(M) * N;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        float s = 0.0f;
+        for (int z = 0; z < slices; ++z) s += partial[z * n + i];
+        store<EPI>(y, i, s, bias, static_cast<int>(i % N));
+    }
 }
 
-// Lazily grown device workspace for split-K partial sums (engine is single-stream).
-float* gemv_workspace(size_t floats) {
+// Lazily grown device workspace for K-slice partial sums (engine is single-stream).
+float* slice_workspace(size_t floats) {
     static float* buf = nullptr;
     static size_t cap = 0;
     if (floats > cap) {
@@ -212,8 +240,9 @@ MatmulImpl parse_matmul_impl(const std::string& s) {
     if (s == "naive") return MatmulImpl::Naive;
     if (s == "tiled") return MatmulImpl::Tiled;
     if (s == "tiled_reg") return MatmulImpl::TiledReg;
+    if (s == "tiled_regk") return MatmulImpl::TiledRegK;
     if (s == "cublas") return MatmulImpl::Cublas;
-    throw std::invalid_argument("unknown --matmul '" + s + "' (naive|tiled|tiled_reg|cublas)");
+    throw std::invalid_argument("unknown --matmul '" + s + "' (naive|tiled|tiled_reg|tiled_regk|cublas)");
 }
 
 const char* to_string(MatmulImpl impl) {
@@ -221,6 +250,7 @@ const char* to_string(MatmulImpl impl) {
         case MatmulImpl::Naive: return "naive";
         case MatmulImpl::Tiled: return "tiled";
         case MatmulImpl::TiledReg: return "tiled_reg";
+        case MatmulImpl::TiledRegK: return "tiled_regk";
         case MatmulImpl::Cublas: return "cublas";
     }
     return "?";
@@ -240,10 +270,49 @@ void matmul_tiled(const float* A, const float* B, float* C, int M, int K, int N,
     CUDA_CHECK_LAST();
 }
 
-void matmul_tiled_reg(const float* A, const float* B, float* C, int M, int K, int N, cudaStream_t stream) {
-    const dim3 grid(ceil_div(N, kBN), ceil_div(M, kBM));
-    matmul_tiled_reg_kernel<<<grid, kRegThreads, 0, stream>>>(A, B, C, M, K, N);
+template <Epilogue EPI>
+static void launch_sum_slices(const float* partial, float* y, int slices, int M, int N, const float* bias,
+                              cudaStream_t stream) {
+    const int grid = static_cast<int>(std::min<size_t>((static_cast<size_t>(M) * N + 255) / 256, 65535));
+    sum_slices_kernel<EPI><<<grid, 256, 0, stream>>>(partial, y, slices, M, N, bias);
     CUDA_CHECK_LAST();
+}
+
+template <Epilogue EPI>
+static void launch_tiled_reg(const float* A, const float* B, float* C, int M, int K, int N, const float* bias,
+                             cudaStream_t stream) {
+    const dim3 grid(ceil_div(N, 64), ceil_div(M, 64));
+    matmul_regtile_kernel<64, 64, 4, 4, EPI, float><<<grid, 256, 0, stream>>>(A, B, C, M, K, N, bias, K, N);
+    CUDA_CHECK_LAST();
+}
+
+template <Epilogue EPI, typename W>
+static void launch_tiled_regk(const float* A, const W* B, float* C, int M, int K, int N, const float* bias, int ldb,
+                              cudaStream_t stream) {
+    constexpr int kTileRK = 128, kTargetBlocks = 128;  // ~2.7 blocks per SM: best or near-best on all shapes swept
+    const int blocks = ceil_div(N, kTileRK) * ceil_div(M, kTileRK);
+    int slices = std::max(1, std::min(ceil_div(kTargetBlocks, blocks), ceil_div(K, 4 * kBK)));
+    const int k_chunk = ceil_div(ceil_div(K, slices), kBK) * kBK;
+    slices = ceil_div(K, k_chunk);
+    const dim3 grid(ceil_div(N, kTileRK), ceil_div(M, kTileRK), slices);
+    if (slices == 1) {
+        matmul_regtile_kernel<128, 128, 8, 8, EPI, W><<<grid, 256, 0, stream>>>(A, B, C, M, K, N, bias, k_chunk, ldb);
+        CUDA_CHECK_LAST();
+        return;
+    }
+    float* partial = slice_workspace(static_cast<size_t>(slices) * M * N);
+    matmul_regtile_kernel<128, 128, 8, 8, Epilogue::None, W><<<grid, 256, 0, stream>>>(A, B, partial, M, K, N, nullptr,
+                                                                                      k_chunk, ldb);
+    CUDA_CHECK_LAST();
+    launch_sum_slices<EPI>(partial, C, slices, M, N, bias, stream);
+}
+
+void matmul_tiled_reg(const float* A, const float* B, float* C, int M, int K, int N, cudaStream_t stream) {
+    launch_tiled_reg<Epilogue::None>(A, B, C, M, K, N, nullptr, stream);
+}
+
+void matmul_tiled_regk(const float* A, const float* B, float* C, int M, int K, int N, cudaStream_t stream) {
+    launch_tiled_regk<Epilogue::None>(A, B, C, M, K, N, nullptr, N, stream);
 }
 
 void matmul_cublas(const float* A, const float* B, float* C, int M, int K, int N, cudaStream_t stream) {
@@ -260,23 +329,82 @@ void gemv_naive(const float* x, const float* W, float* y, int K, int N, cudaStre
     CUDA_CHECK_LAST();
 }
 
-void gemv_splitk(const float* x, const float* W, float* y, int K, int N, cudaStream_t stream) {
-    const bool vec4 = (N % 4 == 0) && (reinterpret_cast<uintptr_t>(W) % 16 == 0);
-    const int cols_per_block = vec4 ? 128 : 32;
+// Launches the split-K kernel; returns the number of K slices. `direct`: with a single slice, write straight to y.
+template <typename T>
+static int gemv_splitk_partials(const float* x, const T* W, float* y, int K, int N, int ldw, bool direct,
+                                float** partial, cudaStream_t stream) {
+    constexpr int kVec = 16 / sizeof(T);  // 16-byte loads: 4 floats or 8 halves
+    const bool wide = (ldw % kVec == 0) && (reinterpret_cast<uintptr_t>(W) % 16 == 0);
+    const int cols_per_block = wide ? 32 * kVec : 32;
     const int col_blocks = ceil_div(N, cols_per_block);
     // Enough blocks to keep every SM busy (~8 blocks per SM), but each K slice keeps >= 8 rows per warp-group.
     constexpr int kTargetBlocks = 48 * 8;
     int slices = std::max(1, std::min(ceil_div(kTargetBlocks, col_blocks), ceil_div(K, 2 * kGemvWarps)));
     int k_chunk = ceil_div(ceil_div(K, slices), kGemvWarps) * kGemvWarps;  // multiple of the warp count
     slices = ceil_div(K, k_chunk);
-    float* out = slices == 1 ? y : gemv_workspace(static_cast<size_t>(slices) * N);
+    float* out = (slices == 1 && direct) ? y : slice_workspace(static_cast<size_t>(slices) * N);
+    *partial = out;
     const dim3 grid(col_blocks, slices);
-    if (vec4) gemv_splitk_kernel<4><<<grid, 32 * kGemvWarps, 0, stream>>>(x, W, out, K, N, k_chunk);
-    else gemv_splitk_kernel<1><<<grid, 32 * kGemvWarps, 0, stream>>>(x, W, out, K, N, k_chunk);
+    if (wide) gemv_splitk_kernel<kVec, T><<<grid, 32 * kGemvWarps, 0, stream>>>(x, W, out, K, N, k_chunk, ldw);
+    else gemv_splitk_kernel<1, T><<<grid, 32 * kGemvWarps, 0, stream>>>(x, W, out, K, N, k_chunk, ldw);
     CUDA_CHECK_LAST();
-    if (slices > 1) {
-        sum_slices_kernel<<<ceil_div(N, 256), 256, 0, stream>>>(out, y, slices, N);
-        CUDA_CHECK_LAST();
+    return slices;
+}
+
+void gemv_splitk(const float* x, const float* W, float* y, int K, int N, cudaStream_t stream) {
+    float* partial;
+    const int slices = gemv_splitk_partials(x, W, y, K, N, N, true, &partial, stream);
+    if (slices > 1) launch_sum_slices<Epilogue::None>(partial, y, slices, 1, N, nullptr, stream);
+}
+
+template <Epilogue EPI>
+static void linear_fused_impl(const float* A, const float* B, const float* bias, float* C, int M, int K, int N,
+                              MatmulImpl impl, cudaStream_t stream) {
+    if (M == 1) {
+        float* partial;
+        const int slices = gemv_splitk_partials(A, B, C, K, N, N, false, &partial, stream);
+        launch_sum_slices<EPI>(partial, C, slices, 1, N, bias, stream);
+    } else if (impl == MatmulImpl::TiledRegK) {
+        launch_tiled_regk<EPI>(A, B, C, M, K, N, bias, N, stream);
+    } else {
+        launch_tiled_reg<EPI>(A, B, C, M, K, N, bias, stream);
+    }
+}
+
+void linear_fused(const float* A, const float* B, const float* bias, float* C, int M, int K, int N, Epilogue epi,
+                  MatmulImpl impl, cudaStream_t stream) {
+    if (!supports_fused_epilogue(impl)) throw std::invalid_argument("linear_fused: tiled_reg / tiled_regk only");
+    switch (epi) {
+        case Epilogue::None: matmul(A, B, C, M, K, N, impl, stream); return;
+        case Epilogue::Bias: linear_fused_impl<Epilogue::Bias>(A, B, bias, C, M, K, N, impl, stream); return;
+        case Epilogue::BiasGelu: linear_fused_impl<Epilogue::BiasGelu>(A, B, bias, C, M, K, N, impl, stream); return;
+        case Epilogue::BiasResidual:
+            linear_fused_impl<Epilogue::BiasResidual>(A, B, bias, C, M, K, N, impl, stream);
+            return;
+    }
+}
+
+template <Epilogue EPI>
+static void linear_half_impl(const float* A, const __half* B, int ldb, const float* bias, float* C, int M, int K, int N,
+                             cudaStream_t stream) {
+    if (M == 1) {
+        float* partial;
+        const bool direct = EPI == Epilogue::None;
+        const int slices = gemv_splitk_partials(A, B, C, K, N, ldb, direct, &partial, stream);
+        if (!direct || slices > 1) launch_sum_slices<EPI>(partial, C, slices, 1, N, bias, stream);
+    } else {
+        launch_tiled_regk<EPI>(A, B, C, M, K, N, bias, ldb, stream);
+    }
+}
+
+void linear_half(const float* A, const half_bits* Bh, int ldb, const float* bias, float* C, int M, int K, int N,
+                 Epilogue epi, cudaStream_t stream) {
+    const __half* B = reinterpret_cast<const __half*>(Bh);
+    switch (epi) {
+        case Epilogue::None: linear_half_impl<Epilogue::None>(A, B, ldb, nullptr, C, M, K, N, stream); return;
+        case Epilogue::Bias: linear_half_impl<Epilogue::Bias>(A, B, ldb, bias, C, M, K, N, stream); return;
+        case Epilogue::BiasGelu: linear_half_impl<Epilogue::BiasGelu>(A, B, ldb, bias, C, M, K, N, stream); return;
+        case Epilogue::BiasResidual: linear_half_impl<Epilogue::BiasResidual>(A, B, ldb, bias, C, M, K, N, stream); return;
     }
 }
 
@@ -292,7 +420,8 @@ void matmul(const float* A, const float* B, float* C, int M, int K, int N, Matmu
         switch (impl) {
             case MatmulImpl::Naive: gemv_naive(A, B, C, K, N, stream); return;
             case MatmulImpl::Tiled:
-            case MatmulImpl::TiledReg: gemv_splitk(A, B, C, K, N, stream); return;
+            case MatmulImpl::TiledReg:
+            case MatmulImpl::TiledRegK: gemv_splitk(A, B, C, K, N, stream); return;
             case MatmulImpl::Cublas: gemv_cublas(A, B, C, K, N, stream); return;
         }
     }
@@ -300,6 +429,7 @@ void matmul(const float* A, const float* B, float* C, int M, int K, int N, Matmu
         case MatmulImpl::Naive: matmul_naive(A, B, C, M, K, N, stream); return;
         case MatmulImpl::Tiled: matmul_tiled(A, B, C, M, K, N, stream); return;
         case MatmulImpl::TiledReg: matmul_tiled_reg(A, B, C, M, K, N, stream); return;
+        case MatmulImpl::TiledRegK: matmul_tiled_regk(A, B, C, M, K, N, stream); return;
         case MatmulImpl::Cublas: matmul_cublas(A, B, C, M, K, N, stream); return;
     }
 }

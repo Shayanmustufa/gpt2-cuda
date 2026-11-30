@@ -25,8 +25,14 @@ struct CliArgs {
     std::string dump_dir;          // --dump DIR: verification forward pass only
     int threads = 0;               // OpenMP threads (0 = default)
     bool quiet = false;            // don't stream text
+    int repeat = 1;                // run the same generation N times in this process (benchmarks)
     bool json = false;             // print one machine-readable JSON line with results
-    std::string matmul = "tiled_reg";  // GPU only: naive | tiled | tiled_reg | cublas
+    std::string matmul = "tiled_regk";  // GPU only: naive | tiled | tiled_reg | tiled_regk | cublas
+    std::string attention = "fused";   // GPU only: unfused | fused
+    bool fuse = true;                  // GPU only: fused linear epilogues (tiled_reg / tiled_regk)
+    bool profile = false;              // GPU only: per-kernel time breakdown
+    std::string dtype = "fp32";        // GPU only: fp32 | fp16 (weights + KV cache) | fp16w (weights only); arithmetic is FP32
+    std::string dump_only;             // with --dump: write only this tensor
 };
 
 inline void print_usage(const char* exe) {
@@ -43,8 +49,14 @@ inline void print_usage(const char* exe) {
         "  --ignore-eot           keep generating after <|endoftext|>\n"
         "  --dump DIR             dump every intermediate tensor of one forward pass (verification)\n"
         "  --threads N            OpenMP threads (OpenMP build only)\n"
-        "  --matmul naive|tiled|tiled_reg|cublas   GPU matmul/GEMV kernels (default tiled_reg)\n"
+        "  --matmul naive|tiled|tiled_reg|tiled_regk|cublas   GPU matmul/GEMV kernels (default tiled_regk)\n"
+        "  --attention unfused|fused   GPU attention kernels (default fused)\n"
+        "  --no-fuse              separate bias/GELU/residual kernels instead of fused epilogues (GPU)\n"
+        "  --dtype fp32|fp16|fp16w   storage: fp16 = weights + KV cache, fp16w = weights only (GPU)\n"
+        "  --dump-only NAME       with --dump: write only tensor NAME (e.g. logits)\n"
+        "  --profile              per-kernel GPU time breakdown\n"
         "  --quiet                don't print generated text\n"
+        "  --repeat N             repeat the generation N times in one process (one JSON line each)\n"
         "  --json                 print a JSON result line\n", exe);
 }
 
@@ -85,7 +97,13 @@ inline CliArgs parse_args(const std::vector<std::string>& args) {
         else if (k == "--dump") a.dump_dir = need(i);
         else if (k == "--threads") a.threads = std::stoi(need(i));
         else if (k == "--matmul") a.matmul = need(i);
+        else if (k == "--attention") a.attention = need(i);
+        else if (k == "--no-fuse") a.fuse = false;
+        else if (k == "--profile") a.profile = true;
+        else if (k == "--dtype") a.dtype = need(i);
+        else if (k == "--dump-only") a.dump_only = need(i);
         else if (k == "--quiet") a.quiet = true;
+        else if (k == "--repeat") a.repeat = std::stoi(need(i));
         else if (k == "--json") a.json = true;
         else throw std::invalid_argument("unknown option " + k);
     }

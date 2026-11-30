@@ -7,6 +7,7 @@
 
 #include "common/cuda_check.h"
 #include "common/timer.h"
+#include "kernels/half.h"
 
 namespace gpt2 {
 
@@ -48,6 +49,10 @@ DeviceWeights& DeviceWeights::operator=(DeviceWeights&& o) noexcept {
         std::swap(d_data, o.d_data);
         std::swap(d_wte_t, o.d_wte_t);
         std::swap(params, o.params);
+        std::swap(d_half, o.d_half);
+        std::swap(half, o.half);
+        std::swap(half_lm_head, o.half_lm_head);
+        std::swap(lm_ld, o.lm_ld);
         std::swap(bytes, o.bytes);
         std::swap(upload_ms, o.upload_ms);
     }
@@ -57,6 +62,7 @@ DeviceWeights& DeviceWeights::operator=(DeviceWeights&& o) noexcept {
 DeviceWeights::~DeviceWeights() {
     if (d_data) cudaFree(d_data);
     if (d_wte_t) cudaFree(d_wte_t);
+    if (d_half) cudaFree(d_half);
 }
 
 DeviceWeights load_device_weights(const std::string& path) {
@@ -106,6 +112,63 @@ DeviceWeights load_device_weights(const std::string& path) {
     CUDA_CHECK(cudaDeviceSynchronize());
     w.upload_ms = timer.elapsed_ms();
     return w;
+}
+
+void convert_to_half(DeviceWeights& w) {
+    const ModelConfig& c = w.cfg;
+    auto is_matrix = [](const TensorInfo& t) {
+        const size_t dot = t.name.find('.');
+        if (dot == std::string::npos) return false;  // wte / wpe / lnf stay FP32
+        const std::string s = t.name.substr(dot + 1);
+        return s == "attn_w" || s == "attnproj_w" || s == "fc_w" || s == "fcproj_w";
+    };
+    const auto layout = param_layout(c);
+    w.lm_ld = (c.vocab_size + 7) / 8 * 8;
+    size_t n_half = static_cast<size_t>(c.d_model) * w.lm_ld, n_keep = 0;
+    for (const auto& t : layout) (is_matrix(t) ? n_half : n_keep) += t.numel;
+
+    float* d_keep = nullptr;
+    CUDA_CHECK(cudaMalloc(&w.d_half, n_half * sizeof(unsigned short)));
+    CUDA_CHECK(cudaMalloc(&d_keep, n_keep * sizeof(float)));
+    w.half.assign(c.n_layer, HalfLayer{});
+    ParamPtrs np;
+    np.layers.assign(c.n_layer, LayerParams{});  // all matrix pointers null
+    unsigned short* h = w.d_half;
+    float* k = d_keep;
+    for (const auto& t : layout) {
+        const float* src = w.d_data + t.offset;
+        const size_t dot = t.name.find('.');
+        const int l = dot == std::string::npos ? -1 : std::stoi(t.name.substr(1, dot - 1));
+        const std::string s = dot == std::string::npos ? t.name : t.name.substr(dot + 1);
+        if (is_matrix(t)) {
+            kernels::float_to_half(src, h, static_cast<int>(t.shape[0]), static_cast<int>(t.shape[1]),
+                                   static_cast<int>(t.shape[1]));
+            HalfLayer& H = w.half[l];
+            (s == "attn_w" ? H.attn_w : s == "attnproj_w" ? H.attnproj_w : s == "fc_w" ? H.fc_w : H.fcproj_w) = h;
+            h += t.numel;  // every matrix width is a multiple of 8, so the next one stays 16-byte aligned
+            continue;
+        }
+        CUDA_CHECK(cudaMemcpy(k, src, t.numel * sizeof(float), cudaMemcpyDeviceToDevice));
+        if (s == "wte") np.wte = k;
+        else if (s == "wpe") np.wpe = k;
+        else if (s == "lnf_w") np.lnf_w = k;
+        else if (s == "lnf_b") np.lnf_b = k;
+        else {
+            LayerParams& L = np.layers[l];
+            (s == "ln1_w" ? L.ln1_w : s == "ln1_b" ? L.ln1_b : s == "attn_b" ? L.attn_b : s == "attnproj_b" ? L.attnproj_b
+             : s == "ln2_w" ? L.ln2_w : s == "ln2_b" ? L.ln2_b : s == "fc_b" ? L.fc_b : L.fcproj_b) = k;
+        }
+        k += t.numel;
+    }
+    kernels::float_to_half(w.d_wte_t, h, c.d_model, c.vocab_size, w.lm_ld);
+    w.half_lm_head = h;
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(w.d_data));
+    CUDA_CHECK(cudaFree(w.d_wte_t));
+    w.d_data = d_keep;
+    w.d_wte_t = nullptr;
+    w.params = std::move(np);
+    w.bytes = n_half * sizeof(unsigned short) + n_keep * sizeof(float);
 }
 
 }  // namespace gpt2

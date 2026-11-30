@@ -16,7 +16,7 @@ The project is built and run **only on this PC** (decision Q6). Project root: **
 | **Measured device→device bandwidth** | **~302 GB/s** (32 MB copy; 283–296 GB/s in shmoo at 54–67 MB) = ~84% of theoretical | `bandwidthTest` |
 | Host↔device (PCIe) | H→D 23.2 GB/s, D→H 25.5 GB/s | `bandwidthTest` |
 | **FP32 peak** | 6,144 × 2 FLOP × 2.175 GHz ≈ **26.7 TFLOPS** | computed |
-| Driver | **571.59**, supports CUDA runtime ≤ **12.8**. Driver was **not** changed by the toolkit install | `nvidia-smi` |
+| Driver | **Since 2026-11-30: 596.71 (CUDA 13.2 runtime); counters were blocked after the update and work again.** Phases 0–6 were measured on **571.59**, supports CUDA runtime ≤ **12.8**. Driver was **not** changed by the toolkit install | `nvidia-smi` |
 | CPU | Intel Core i7-14700 — 20 cores (8P + 12E), 28 threads, AVX2 (no AVX-512) | WMI |
 | RAM | 31.7 GB | WMI |
 

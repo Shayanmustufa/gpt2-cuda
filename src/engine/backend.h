@@ -28,6 +28,9 @@ public:
     // Verification (F9): fresh forward over T tokens that dumps every intermediate tensor and the
     // logits of ALL positions. Resets the cache first.
     virtual void dump_forward(const int* ids, int T, Dumper& dumper) = 0;
+
+    // Per-kernel breakdown text (GPU backend with --profile); empty otherwise.
+    virtual std::string profile_report() const { return {}; }
 };
 
 }  // namespace gpt2

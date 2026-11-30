@@ -69,6 +69,15 @@ The check is `|ours − ref| ≤ atol + rtol·|ref|` elementwise. We also report
 | D15 | 2026-11-19 | CPU ops: OpenMP loops only distribute tasks; each task body is a `__declspec(noinline)` helper. Decode matmul tiles are narrowed only when multiple threads exist (serial keeps 256-column tiles); matmul uses `schedule(dynamic,1)` | MSVC does not vectorize loops inside outlined OpenMP regions (C5002 reason 501). Narrow strips in the serial build cost 40% (bad prefetching) |
 | D16 | 2026-11-19 | Benchmark methodology: kernel micro-benchmarks time batches of 20 launches with the weight operand rotating over ≥ 160 MB (L2-cold); end-to-end uses median decode step of a warm process; CPU scaling = best of N runs | Reproduces real inference (weights stream from DRAM); avoids launch-latency and cache artifacts |
 
+| D17 | 2026-11-30 | Defaults: `--matmul tiled_regk` (128×128 tile, 8×8 register tile, K-sliced), `--attention fused` (online softmax), fused bias/GELU/residual epilogues. All earlier variants stay selectable (`--matmul tiled_reg --attention unfused --no-fuse` = Phase 6) | Measured ablation (07-results-log 7.1). Supersedes D13 |
+| D18 | 2026-11-30 | Dump mode with fused epilogues does not produce `.fc/.attnproj/.fcproj` (they never exist); `check_layers.py --fused` skips and reports them; `--no-fuse` produces all tensors | Full coverage kept via `--no-fuse`; fused epilogues are unit-tested bit-identical |
+| D19 | 2026-11-30 | Performance comparisons must be re-measured in one session with interleaved variants and a reported spread (`bench/ablation.py`) | Driver changed 571.59 → 596.71 between phases |
+| D22 | 2026-11-30 | **FP16 storage is opt-in** (`--dtype fp16` or `fp16w`), FP32 stays the default. It passes top-1 ≥ 99% but fails the 1e-2 per-layer limit, which was **not** loosened | 07-results-log 7.8 |
+| D21 | 2026-11-30 | ncu reports use `--cache-control none` and are cross-checked with Nsight Systems; kernels that consume freshly written data are flagged unreliable | Replay/flush artifacts of up to 3× |
+| D20 | 2026-11-30 | `check_generation.py` frees the HF model before running our exe | XL + HF together exceeded the Windows commit limit while a WSL VM held 9.7 GB |
+
 ## Open items (need the user)
+- ~~Nsight Compute blocked~~: working again since 2026-11-30 without elevation, after the user acted on the admin-side steps (exact cause not established; registry value was already 0).
+- ~~FP16 stretch~~: done 2026-11-30 (D22).
 - Review/approve `05-plan.md` and `06-phases.md` before Phase 0 code (build skeleton) starts.
 - ~~Reboot + re-test `ncu`~~ — done 2026-11-17, counters accessible.

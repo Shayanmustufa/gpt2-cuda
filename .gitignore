@@ -16,6 +16,7 @@ out/
 
 # Verification / profiling artifacts
 verify/ref/
+verify/ref_fp16*/
 verify/out/
 *.nsys-rep
 *.ncu-rep

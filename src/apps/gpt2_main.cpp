@@ -4,6 +4,7 @@
 //   gpt2.exe --model xl --prompt-file p.txt --greedy --json
 //   gpt2.exe --ids 464,2068 --dump verify/out/x            (verification forward pass)
 #include <cstdio>
+#include <stdexcept>
 
 #include "apps/cli_runner.h"
 #include "common/cli_utf8.h"
@@ -25,6 +26,15 @@ int main(int argc, char** argv) {
     try {
         GpuOptions opt;
         opt.matmul = kernels::parse_matmul_impl(args.matmul);
+        if (args.attention != "fused" && args.attention != "unfused")
+            throw std::invalid_argument("--attention must be unfused or fused");
+        opt.fused_attention = args.attention == "fused";
+        opt.fuse_linear = args.fuse;
+        opt.profile = args.profile;
+        if (args.dtype != "fp32" && args.dtype != "fp16" && args.dtype != "fp16w")
+            throw std::invalid_argument("--dtype must be fp32, fp16 or fp16w");
+        opt.fp16 = args.dtype != "fp32";
+        opt.fp16_kv = args.dtype == "fp16";
         WallTimer load_timer;
         GpuModel model(args.model, opt);
         Tokenizer tok(args.tokenizer);

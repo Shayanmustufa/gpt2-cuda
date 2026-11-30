@@ -22,8 +22,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import ROOT, SIZES, load_hf_model, load_prompts, prompt_ids, write_tensor_dir  # noqa: E402
 
 
+def round_like_fp16_engine(model, keep: list, kv: bool) -> None:
+    """Makes PyTorch use exactly what `gpt2.exe --dtype fp16` stores in FP16 (weight matrices, LM head, cached K and V), with
+    FP32 arithmetic. Embeddings, LayerNorm and biases stay FP32. Separates inherent FP16 rounding from kernel bugs."""
+    def r(t):
+        return t.half().float()
+    for blk in model.transformer.h:
+        for m in (blk.attn.c_attn, blk.attn.c_proj, blk.mlp.c_fc, blk.mlp.c_proj):
+            m.weight.data = r(m.weight.data)
+    model.lm_head.weight = torch.nn.Parameter(r(model.transformer.wte.weight.data))  # untie: only the head is rounded
+    for blk in model.transformer.h if kv else ():
+        def hook(_m, _i, out, d=model.config.n_embd):  # the dump hook runs first and records the unrounded qkv
+            out = out.clone()
+            out[..., d:] = r(out[..., d:])
+            return out
+        keep.append((blk.attn.c_attn, hook))
+
+
 @torch.no_grad()
-def dump(model, ids: list[int], out_dir: Path, device: str) -> None:
+def dump(model, ids: list[int], out_dir: Path, device: str, extra_hooks=()) -> None:
     captured: dict[str, torch.Tensor] = {}
     hooks = []
 
@@ -56,6 +73,7 @@ def dump(model, ids: list[int], out_dir: Path, device: str) -> None:
         ]
     hooks.append(tr.ln_f.register_forward_hook(save("lnf")))
 
+    hooks += [m.register_forward_hook(h) for m, h in extra_hooks]
     out = model(torch.tensor([ids], device=device), use_cache=False)
     for h in hooks:
         h.remove()
@@ -77,6 +95,7 @@ def main() -> None:
     ap.add_argument("--prompt", help="prompt name from verify/prompts.json")
     ap.add_argument("--all", action="store_true", help="dump every prompt in prompts.json")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--fp16-rounded", choices=("fp16", "fp16w"), help="same FP16 storage rounding as gpt2.exe --dtype X")
     ap.add_argument("--out", type=Path, default=ROOT / "verify" / "ref")
     args = ap.parse_args()
 
@@ -86,10 +105,13 @@ def main() -> None:
         if not prompts:
             sys.exit(f"unknown prompt {args.prompt!r}")
     model = load_hf_model(args.model, args.device)
+    extra: list = []
+    if args.fp16_rounded:
+        round_like_fp16_engine(model, extra, args.fp16_rounded == "fp16")
     for p in prompts:
         ids = prompt_ids(p["text"])
         out_dir = args.out / args.model / p["name"]
-        dump(model, ids, out_dir, args.device)
+        dump(model, ids, out_dir, args.device, extra)
         print(f"[{args.model}/{p['name']}] {len(ids)} tokens -> {out_dir}")
 
 

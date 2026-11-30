@@ -15,7 +15,8 @@ namespace gpt2 {
 
 class Dumper {
 public:
-    explicit Dumper(std::string dir) : dir_(std::move(dir)) {
+    // only: if not empty, every other tensor is ignored
+    explicit Dumper(std::string dir, std::string only = {}) : dir_(std::move(dir)), only_(std::move(only)) {
         std::filesystem::create_directories(dir_);
         manifest_ = std::fopen((dir_ + "/manifest.txt").c_str(), "w");
         if (!manifest_) throw std::runtime_error("cannot create " + dir_ + "/manifest.txt");
@@ -26,8 +27,11 @@ public:
     Dumper(const Dumper&) = delete;
     Dumper& operator=(const Dumper&) = delete;
 
+    bool wants(const std::string& name) const { return only_.empty() || only_ == name; }
+
     // `data` must be HOST memory holding prod(shape) floats.
     void dump(const std::string& name, const float* data, const std::vector<int>& shape) {
+        if (!wants(name)) return;
         size_t n = 1;
         for (int s : shape) n *= static_cast<size_t>(s);
         std::FILE* f = std::fopen((dir_ + "/" + name + ".bin").c_str(), "wb");
@@ -41,7 +45,7 @@ public:
     }
 
 private:
-    std::string dir_;
+    std::string dir_, only_;
     std::FILE* manifest_ = nullptr;
 };
 

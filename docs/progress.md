@@ -13,7 +13,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done · ⚠️ blocked
 | 4 | F5 attention + full GPU forward | ✅ | 2026-11-19 |
 | 5 | F6 KV cache + generation, F7 sampling, CLI | ✅ | 2026-11-19 |
 | 6 | Optimization I + OpenMP | ✅ | 2026-11-19 |
-| 7 | Profiling + Optimization II | ⬜ | |
+| 7 | Profiling + Optimization II | ✅ (FP16 stretch done, opt-in; CUDA Graphs skipped) | 2026-11-30 |
 | 8 | Benchmarks & scaling | ⬜ | |
 | 9 | Report & demo | ⬜ | |
 
@@ -214,3 +214,23 @@ GPU decode gain vs Phase 5: +37 to +55% across sizes; XL decode now at 82% of me
 **Experiment (no change kept for decode):** `schedule(dynamic,1)` for matmul to balance P/E cores did not improve decode past 8 threads (19–20 ms either way) → decode is bandwidth + fork/join bound (~40 GB/s CPU ceiling), not imbalance-bound. Kept for its small prefill gain at 8 threads (5.6× → 6.3×).
 
 **Open items carried to Phase 7:** naive attention QKᵀ/P·V kernels (≈ 25% of Small decode time, 4.7 ms for a 1024-token prefill), narrow-N GEMM occupancy (fc-proj / attn-proj at 19–26% of cuBLAS), ~170 kernel launches per decoded token.
+
+
+### 2026-11-30 — Phase 7 complete (Profiling + Optimization II)
+Numbers: `docs/07-results-log.md` Phase 7 (includes **corrections to Phase 6 statements that were estimates**).
+
+**Files:** `src/common/gpu_profiler.h` (`--profile`), `src/kernels/attention_fused.cu` (online-softmax prefill + key-split decode),
+`src/kernels/matmul.{h,cu}` (`tiled_regk`, fused epilogues), `src/engine/gpu_model.{h,cu}`, `bench/ablation.py`,
+`verify/{compare,check_layers,check_generation}.py`, `tests/test_kernels.cu`.
+
+**Acceptance**
+- Unit tests 246/246 (fused attention: 11 cases; fused epilogues bit-identical to separate kernels). Sampler 3,200/3,200.
+- Greedy vs HF: 20/20 identical (4 sizes × 5 prompts, default config).
+- Layers vs PyTorch: fused default passes on all 4 sizes × 5 prompts; `--no-fuse` (every tensor) on Small and Medium. Not run: `--no-fuse` on Large/XL.
+- Nsight Systems + `--profile` breakdowns done. Nsight Compute reports done for Small (default + Phase 6 config, `bench/ncu_report.py`); XL not collected (memory), with unreliable rows flagged after cross-checking against Nsight Systems.
+
+**Incidents:** (1) driver changed 571.59 → 596.71, baseline re-measured; (2) XL ran out of commit memory while a WSL VM held 9.7 GB →
+check script frees the HF model first, unused score buffer no longer allocated; (3) the PC rebooted mid-check, checks rerun;
+(4) I overwrote `bench/results/e2e_gpu.csv` with a small-only run and restored it from the git index.
+
+**Git:** Phases 6 and 7 are not committed. Phase 6 is staged, Phase 7 is in the working tree.

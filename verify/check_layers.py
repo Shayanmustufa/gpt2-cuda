@@ -27,11 +27,14 @@ def main() -> None:
     ap.add_argument("--prompts", nargs="*", help="subset of prompt names (default: all with a reference)")
     ap.add_argument("--atol", type=float, default=1e-3)
     ap.add_argument("--rtol", type=float, default=1e-3)
+    ap.add_argument("--ref", type=Path, default=ROOT / "verify" / "ref", help="reference dump root")
+    ap.add_argument("--fused", action="store_true",
+                    help="fused epilogues: .fc/.attnproj/.fcproj do not exist, so they are skipped (and reported)")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="extra args for the exe")
     a = ap.parse_args()
 
-    ref_root = ROOT / "verify" / "ref" / a.model
+    ref_root = a.ref / a.model
     if not ref_root.exists():
         sys.exit(f"no reference dumps in {ref_root}; run verify/dump_reference.py --model {a.model} --all")
     names = a.prompts or sorted(p.name for p in ref_root.iterdir() if (p / "manifest.txt").exists())
@@ -48,7 +51,8 @@ def main() -> None:
             ok_all = False
             continue
         print(f"--- {a.model}/{name} ({len(ids.split(','))} tokens)")
-        ok_all &= compare(ref_dir, out_dir, a.atol, a.rtol, a.verbose)
+        ok_all &= compare(ref_dir, out_dir, a.atol, a.rtol, a.verbose,
+                          skip=(".fc", ".attnproj", ".fcproj") if a.fused else ())
     print("ALL PASS" if ok_all else "SOME FAILED")
     sys.exit(0 if ok_all else 1)
 

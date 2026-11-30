@@ -30,10 +30,14 @@ DEFAULT_ATOL, DEFAULT_RTOL, DEFAULT_STOL = 1e-3, 1e-3, 1e-5
 
 
 def compare(ref_dir: Path, ours_dir: Path, atol: float = DEFAULT_ATOL, rtol: float = DEFAULT_RTOL,
-            verbose: bool = False, stol: float = DEFAULT_STOL) -> bool:
+            verbose: bool = False, stol: float = DEFAULT_STOL, skip: tuple[str, ...] = ()) -> bool:
     ref = read_tensor_dir(ref_dir)
     ours = read_tensor_dir(ours_dir)
-    missing = [n for n in ref if n not in ours]
+    # `skip`: suffixes of tensors a fused kernel never materializes (e.g. .fc); always reported, never silent
+    skipped = [n for n in ref if skip and n not in ours and n.endswith(skip)]
+    missing = [n for n in ref if n not in ours and n not in skipped]
+    if skipped:
+        print(f"skipped {len(skipped)} tensors not materialized by fused kernels (*{', *'.join(skip)})")
     if missing:
         print(f"MISSING in ours: {missing[:10]}{' ...' if len(missing) > 10 else ''}")
     n_pass = n_fail = 0

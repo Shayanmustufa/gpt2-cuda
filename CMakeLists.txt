@@ -42,7 +42,7 @@ add_library(gpt2_core STATIC
 
 # GPU-side loader (device upload + wte transpose kernel).
 add_library(gpt2_gpu_core STATIC src/loader/device_weights.cu)
-target_link_libraries(gpt2_gpu_core PUBLIC gpt2_core CUDA::cudart)
+target_link_libraries(gpt2_gpu_core PUBLIC gpt2_core gpt2_kernels CUDA::cudart)
 
 add_executable(inspect_weights src/apps/inspect_weights.cpp)
 target_link_libraries(inspect_weights PRIVATE gpt2_gpu_core)
@@ -70,6 +70,8 @@ target_link_libraries(gpt2_cpu PRIVATE gpt2_cpu_serial)
 add_library(gpt2_kernels STATIC
   src/kernels/matmul.cu         # Saad   F3
   src/kernels/attention.cu      # Saad   F5  (Phase 4)
+  src/kernels/attention_fused.cu # Saad  F5  (Phase 7)
+  src/kernels/half.cu           # FP16 stretch (Phase 7)
   src/kernels/elementwise.cu    # Shayan F4
   src/kernels/layernorm.cu      # Shayan F4
   src/kernels/sampling.cu)      # Shayan F7  (Phase 5)

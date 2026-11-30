@@ -1,0 +1,26 @@
+model,label,phase,kernel,launches,time_us,time_pct,dram_mb,dram_gbs,dram_pct_peak,sm_pct,l2_hit_pct
+small,phase6,prefill,"matmul_regtile_kernel<64, 64, 4, 4, 0>",48,15492.5,75.4,498.19,32,9.4,48.2,83.6
+small,phase6,prefill,attn_scores_kernel,12,2972.4,14.5,28.85,10,2.8,13.3,89.1
+small,phase6,prefill,attn_av_kernel,12,659.1,3.2,37.87,57,16.8,54.0,72.4
+small,phase6,prefill,gemv_splitk_kernel<1>,1,470.2,2.3,155.16,330,96.6,9.7,16.1
+small,phase6,prefill,bias_add_kernel,48,254.1,1.2,29.89,118,34.7,35.4,87.9
+small,phase6,prefill,softmax_causal_kernel<1>,12,214.4,1.0,20.80,97,28.5,60.7,96.5
+small,phase6,prefill,layernorm_warp_kernel,25,148.6,0.7,24.34,164,48.3,25.5,58.6
+small,phase6,prefill,residual_add_kernel,24,125.8,0.6,28.16,224,66.2,9.3,55.2
+small,phase6,prefill,gelu_kernel,12,109.2,0.5,23.72,217,63.9,32.3,76.5
+small,phase6,prefill,kv_append_kernel,12,88.9,0.4,22.20,250,73.7,23.4,50.3
+small,phase6,prefill,embedding_kernel,1,9.7,0.0,2.70,277,81.3,11.7,46.3
+small,phase6,prefill,argmax_kernel,1,8.5,0.0,0.21,25,7.3,0.8,11.0
+small,phase6,decode,gemv_splitk_kernel<4>,48,1075.4,39.2,328.85,306,89.7,4.6,7.3
+small,phase6,decode,attn_av_kernel,12,694.3,25.3,17.65,25,7.4,0.4,4.6
+small,phase6,decode,gemv_splitk_kernel<1>,1,470.1,17.1,154.86,329,96.4,9.7,16.2
+small,phase6,decode,sum_slices_kernel<0>,48,135.4,4.9,9.32,69,20.5,1.0,16.1
+small,phase6,decode,layernorm_warp_kernel,25,96.9,3.5,0.62,6,1.9,0.2,69.3
+small,phase6,decode,bias_add_kernel,48,82.4,3.0,0.86,10,3.1,0.5,72.0
+small,phase6,decode,attn_scores_kernel,12,75.6,2.8,10.18,135,39.7,4.1,8.3
+small,phase6,decode,residual_add_kernel,24,39.5,1.4,0.32,8,2.4,0.1,71.2
+small,phase6,decode,softmax_causal_kernel<1>,12,26.8,1.0,0.14,5,1.6,2.1,87.4
+small,phase6,decode,kv_append_kernel,12,21.7,0.8,0.14,6,1.9,0.4,73.3
+small,phase6,decode,gelu_kernel,12,18.2,0.7,0.08,4,1.3,0.8,89.6
+small,phase6,decode,argmax_kernel,1,7.9,0.3,0.21,26,7.7,0.9,11.2
+small,phase6,decode,embedding_kernel,1,2.2,0.1,0.03,12,3.7,0.2,49.8

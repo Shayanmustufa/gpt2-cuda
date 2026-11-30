@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include "kernels/block_reduce.cuh"
+#include "kernels/half.h"
 
 namespace gpt2::kernels {
 
@@ -24,5 +25,14 @@ inline size_t attention_scratch_floats(int n_head, int T, int pos0) {
 // reduce: softmax reductions — Tree (Phase-4 baseline) or Warp shuffles (Phase 6, default).
 void attention(float* out, const float* qkv, float* k_cache, float* v_cache, float* scores, int T, int pos0,
                int n_head, int head_dim, int n_ctx, cudaStream_t stream = 0, ReduceImpl reduce = ReduceImpl::Warp);
+
+// Fused attention (Phase 7, default): online softmax, no score matrix. Same inputs/outputs and the same cache update as
+// attention(). T > 1: one kernel over (head, 32-query tile); T == 1: keys split over many blocks, then combined.
+// Requires head_dim == 64 (true for every GPT-2 size).
+void attention_fused(float* out, const float* qkv, float* k_cache, float* v_cache, int T, int pos0, int n_head,
+                     int head_dim, int n_ctx, cudaStream_t stream = 0);
+// Same with an FP16 KV cache (FP32 arithmetic).
+void attention_fused(float* out, const float* qkv, half_bits* k_cache, half_bits* v_cache, int T, int pos0, int n_head,
+                     int head_dim, int n_ctx, cudaStream_t stream = 0);
 
 }  // namespace gpt2::kernels

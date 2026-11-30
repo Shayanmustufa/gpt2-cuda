@@ -13,7 +13,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done
 | 4 | 4 | F5 attention + softmax; full GPU forward verified | Saad | ✅ |
 | 5 | 5 | F6 KV cache + prefill/decode, F7 sampling, CLI → end-to-end generation | Saad, Shayan | ✅ |
 | 6 | 6 | Optimization I: tiled GEMM, better GEMV, warp-shuffle reductions, cuBLAS switch; F8 OpenMP | Saad, Shayan | ✅ |
-| 7 | 7 | Profiling (Nsight) + Optimization II: fusion, fused attention; stretch: CUDA Graphs, FP16 | All | ⬜ |
+| 7 | 7 | Profiling (Nsight) + Optimization II: fusion, fused attention; stretch: CUDA Graphs, FP16 | All | ✅ (stretch: FP16 done, fails the 1e-2 layer limit, opt-in; CUDA Graphs skipped) |
 | 8 | 8 | Benchmarks vs CPU / PyTorch; scaling across sizes; plots | All | ⬜ |
 | 9 | 9 | LaTeX report, demo script, presentation | All | ⬜ |
 

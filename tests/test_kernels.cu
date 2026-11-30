@@ -13,6 +13,7 @@
 #include "cpu/cpu_ops.h"
 #include "kernels/attention.h"
 #include "kernels/elementwise.h"
+#include "kernels/half.h"
 #include "kernels/layernorm.h"
 #include "kernels/matmul.h"
 
@@ -135,7 +136,8 @@ void test_layernorm() {
 }
 
 const kernels::MatmulImpl kAllImpls[] = {kernels::MatmulImpl::Naive, kernels::MatmulImpl::Tiled,
-                                         kernels::MatmulImpl::TiledReg, kernels::MatmulImpl::Cublas};
+                                         kernels::MatmulImpl::TiledReg, kernels::MatmulImpl::TiledRegK,
+                                         kernels::MatmulImpl::Cublas};
 
 void test_matmul() {
     struct Shape { int M, K, N; const char* what; };
@@ -196,6 +198,10 @@ void test_attention() {
         {64, 0, 25, 64, "prefill 64 tok (XL heads)"},
         {1, 1023, 25, 64, "decode: last position 1023 (XL heads)"},
         {1024, 0, 12, 64, "prefill full context 1024"},
+        {33, 991, 12, 64, "chunk: 33 tok ending at 1023"},
+        {2, 0, 12, 64, "prefill 2 tok"},
+        {1, 63, 12, 64, "decode: exactly 64 keys"},
+        {1, 64, 12, 64, "decode: 65 keys"},
     };
     const int n_ctx = 1024;
     for (const auto& c : cases) {
@@ -220,6 +226,101 @@ void test_attention() {
             check("  k_cache after append", dkc.host(), kc_ref, 0.0, 0.0);
             check("  v_cache after append", dvc.host(), vc_ref, 0.0, 0.0);
         }
+        DevBuf<float> dqkv(qkv), dkc(kc), dvc(vc), dout(ref.size());
+        CUDA_CHECK(cudaMemset(dout.p, 0xFF, dout.n * sizeof(float)));  // NaN-fill: catches unwritten outputs
+        kernels::attention_fused(dout.p, dqkv.p, dkc.p, dvc.p, c.T, c.pos0, c.H, c.hd, n_ctx);
+        check(std::string("attention[FUSED] ") + c.what, dout.host(), ref, kRdAtol, kRdRtol);
+        check("  k_cache after append", dkc.host(), kc_ref, 0.0, 0.0);
+        check("  v_cache after append", dvc.host(), vc_ref, 0.0, 0.0);
+    }
+}
+
+// Fused epilogues vs matmul + separate bias/GELU/residual kernels: must be bit-identical (same arithmetic).
+void test_linear_fused() {
+    using kernels::Epilogue;
+    struct Shape { int M, K, N; };
+    for (const auto& s : {Shape{253, 768, 3072}, Shape{64, 3072, 768}, Shape{17, 100, 33}, Shape{1, 768, 3072},
+                          Shape{1, 3072, 768}, Shape{1, 100, 33}, Shape{1, 7, 4}, Shape{1, 64, 8192}}) {
+        auto A = random_vec(static_cast<size_t>(s.M) * s.K), B = random_vec(static_cast<size_t>(s.K) * s.N);
+        auto bias = random_vec(s.N), x0 = random_vec(static_cast<size_t>(s.M) * s.N, -50, 50);
+        for (auto impl : {kernels::MatmulImpl::TiledReg, kernels::MatmulImpl::TiledRegK})
+        for (auto epi : {Epilogue::Bias, Epilogue::BiasGelu, Epilogue::BiasResidual}) {
+            const size_t n = static_cast<size_t>(s.M) * s.N;
+            DevBuf<float> dA(A), dB(B), db(bias), sep(n), dx(x0), fused(x0);
+            kernels::matmul(dA.p, dB.p, sep.p, s.M, s.K, s.N, impl);
+            kernels::bias_add(sep.p, db.p, s.M, s.N);
+            if (epi == Epilogue::BiasGelu) kernels::gelu(sep.p, n);
+            if (epi == Epilogue::BiasResidual) kernels::residual_add(dx.p, sep.p, n);
+            kernels::linear_fused(dA.p, dB.p, db.p, fused.p, s.M, s.K, s.N, epi, impl);
+            char name[96];
+            std::snprintf(name, sizeof name, "linear_fused[%s,%s] %dx%dx%d", kernels::to_string(impl),
+                          epi == Epilogue::Bias ? "bias" : epi == Epilogue::BiasGelu ? "bias+gelu" : "bias+resid", s.M,
+                          s.K, s.N);
+            check(name, fused.host(), epi == Epilogue::BiasResidual ? dx.host() : sep.host(), 0.0, 0.0);
+        }
+    }
+}
+
+// FP16 storage, FP32 arithmetic. The reference gets inputs that were ROUNDED to FP16 first (round trip through the
+// conversion kernels), so it checks the kernels themselves at the normal FP32 tolerance, not the rounding.
+std::vector<float> round_to_half(const std::vector<float>& v, int rows, int cols) {
+    DevBuf<float> f(v), back(v.size());
+    DevBuf<kernels::half_bits> h(v.size());
+    kernels::float_to_half(f.p, h.p, rows, cols, cols);
+    kernels::half_to_float(h.p, back.p, rows, cols, cols);
+    return back.host();
+}
+
+void test_half() {
+    using kernels::Epilogue;
+    struct Shape { int M, K, N, ld; const char* what; };
+    for (const auto& s : {Shape{1, 768, 3072, 3072, "fc"}, Shape{1, 3072, 768, 768, "fcproj"},
+                          Shape{1, 768, 50257, 50264, "LM head (padded)"}, Shape{1, 1600, 4800, 4800, "XL qkv"},
+                          Shape{1, 100, 33, 33, "odd (scalar path)"}, Shape{253, 768, 2304, 2304, "qkv"},
+                          Shape{64, 3072, 768, 768, "fcproj"}, Shape{8, 768, 50257, 50264, "LM head (padded)"},
+                          Shape{17, 100, 33, 40, "odd"}}) {
+        auto A = random_vec(static_cast<size_t>(s.M) * s.K);
+        auto B = round_to_half(random_vec(static_cast<size_t>(s.K) * s.N), s.K, s.N);
+        std::vector<float> ref(static_cast<size_t>(s.M) * s.N);
+        cpu::matmul(ref.data(), A.data(), B.data(), nullptr, s.M, s.K, s.N);
+        DevBuf<float> dA(A), dB(B), out(ref.size());
+        DevBuf<kernels::half_bits> dH(static_cast<size_t>(s.K) * s.ld);
+        kernels::float_to_half(dB.p, dH.p, s.K, s.N, s.ld);
+        CUDA_CHECK(cudaMemset(out.p, 0xFF, out.n * sizeof(float)));
+        kernels::linear_half(dA.p, dH.p, s.ld, nullptr, out.p, s.M, s.K, s.N, Epilogue::None);
+        char name[96];
+        std::snprintf(name, sizeof name, "linear_half %dx%dx%d %s", s.M, s.K, s.N, s.what);
+        check(name, out.host(), ref, kRdAtol, kRdRtol);
+        auto bias = random_vec(s.N), x0 = random_vec(ref.size(), -50, 50);
+        for (auto epi : {Epilogue::Bias, Epilogue::BiasGelu, Epilogue::BiasResidual}) {
+            DevBuf<float> db(bias), sep(out.host()), dx(x0), fused(x0);
+            kernels::bias_add(sep.p, db.p, s.M, s.N);
+            if (epi == Epilogue::BiasGelu) kernels::gelu(sep.p, ref.size());
+            if (epi == Epilogue::BiasResidual) kernels::residual_add(dx.p, sep.p, ref.size());
+            kernels::linear_half(dA.p, dH.p, s.ld, db.p, fused.p, s.M, s.K, s.N, epi);
+            check("  epilogue bit-identical", fused.host(), epi == Epilogue::BiasResidual ? dx.host() : sep.host(), 0.0, 0.0);
+        }
+    }
+    struct Case { int T, pos0, H; };
+    const int hd = 64, n_ctx = 1024;
+    for (const auto& c : {Case{253, 0, 12}, Case{1, 300, 12}, Case{1, 0, 12}, Case{17, 40, 16}, Case{1, 1023, 25}, Case{1024, 0, 12}}) {
+        const int d = c.H * hd;
+        auto qkv = round_to_half(random_vec(static_cast<size_t>(c.T) * 3 * d, -2, 2), c.T, 3 * d);
+        auto kc = round_to_half(random_vec(static_cast<size_t>(c.H) * n_ctx * hd, -2, 2), c.H * n_ctx, hd);
+        auto vc = round_to_half(random_vec(kc.size(), -2, 2), c.H * n_ctx, hd);
+        std::vector<float> ref(static_cast<size_t>(c.T) * d), sc(static_cast<size_t>(c.T) * c.H * n_ctx), kr = kc, vr = vc;
+        cpu::attention(ref.data(), qkv.data(), kr.data(), vr.data(), sc.data(), c.T, c.pos0, c.H, hd, n_ctx);
+        DevBuf<float> dq(qkv), dk(kc), dv(vc), out(ref.size()), kb(kc.size());
+        DevBuf<kernels::half_bits> hk(kc.size()), hv(vc.size());
+        kernels::float_to_half(dk.p, hk.p, c.H * n_ctx, hd, hd);
+        kernels::float_to_half(dv.p, hv.p, c.H * n_ctx, hd, hd);
+        CUDA_CHECK(cudaMemset(out.p, 0xFF, out.n * sizeof(float)));
+        kernels::attention_fused(out.p, dq.p, hk.p, hv.p, c.T, c.pos0, c.H, hd, n_ctx);
+        char name[96];
+        std::snprintf(name, sizeof name, "attention[FUSED,fp16 cache] T=%d pos0=%d H=%d", c.T, c.pos0, c.H);
+        check(name, out.host(), ref, kRdAtol, kRdRtol);
+        kernels::half_to_float(hk.p, kb.p, c.H * n_ctx, hd, hd);
+        check("  k_cache after append", kb.host(), kr, 0.0, 0.0);
     }
 }
 
@@ -237,6 +338,10 @@ int main() {
     test_gemv();
     std::printf("[F5] attention (unfused: kv_append, scores, causal softmax, P@V)\n");
     test_attention();
+    std::printf("[F3/F4] fused linear epilogues (bit-identical to separate kernels)\n");
+    test_linear_fused();
+    std::printf("[stretch] FP16 weights + KV cache\n");
+    test_half();
     CUDA_CHECK(cudaDeviceSynchronize());
     std::printf("%d/%d tests passed -> %s\n", g_tests - g_failures, g_tests, g_failures ? "FAIL" : "PASS");
     return g_failures ? 1 : 0;
