@@ -147,7 +147,7 @@ The attention kernels already take `pos0` + the cache, so the Phase-5 decode pat
 
 Disk (measured): `verify/ref` 3.6 GB + `verify/out` 4.4 GB (CPU + GPU dumps), git-ignored, on D:. Safe to delete; regenerate with `verify/dump_reference.py` / `check_layers.py`.
 
-**Git:** Phases 0–4 committed as `a6b429e` on `main` (initial commit, 69 files; repo-local identity "Shayan Mustafa").
+**Git:** Phases 0–4 committed as `db1de00` on `main` (initial commit, 69 files; repo-local identity "Shayan Mustafa").
 
 ### 2026-11-19 — Phase 5 complete (F6 KV cache + generation, F7 GPU sampling, gpt2.exe CLI)
 **Files**
@@ -175,7 +175,7 @@ Disk (measured): `verify/ref` 3.6 GB + `verify/out` 4.4 GB (CPU + GPU dumps), gi
 | Large | 251.1 ms (1,008 tok/s) | 21.94 ms/tok (**45.6 tok/s**) | — |
 | XL | 495.9 ms (510 tok/s) | 36.39 ms/tok (**27.5 tok/s**) | — |
 
-**Git:** Phase 5 committed as `cbd0837`.
+**Git:** Phase 5 committed as `baee05e`.
 
 Decode for Small (5.0 ms/tok) vs the bandwidth ceiling: one decode step reads ≈ 0.52 GB (transformer weights 0.34 GB + transposed LM head 0.15 GB + KV cache ≈ 0.03 GB at ~380 positions; `wte`/`wpe` only one row each) → ≈ 1.7 ms/tok at the measured 302 GB/s. The naive engine therefore reaches **≈ 35% of achievable bandwidth**. This is the main target for Phase 6.
 
@@ -233,4 +233,4 @@ Numbers: `docs/07-results-log.md` Phase 7 (includes **corrections to Phase 6 sta
 check script frees the HF model first, unused score buffer no longer allocated; (3) the PC rebooted mid-check, checks rerun;
 (4) I overwrote `bench/results/e2e_gpu.csv` with a small-only run and restored it from the git index.
 
-**Git:** Phases 6 and 7 are not committed. Phase 6 is staged, Phase 7 is in the working tree.
+**Git:** Phase 6 = `b4639d4`, Phase 7 + FP16 + Phase 8 scripts = `3e7292e`. Commit IDs changed on 2026-11-30 when the author email was replaced by the GitHub noreply address before the first push (trees identical). Remote: private GitHub repo `gpt2-cuda`.
