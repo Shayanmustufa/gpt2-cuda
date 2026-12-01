@@ -4,6 +4,7 @@ GPT-2 (Small, Medium, Large, XL) running entirely on our own CUDA kernels: token
 PyTorch is used only to check correctness and to compare speed. PDC course project, FAST NUCES Karachi: Saad Hussain, Shayan Mustafa, Syed Farhan Ali.
 
 - **New to the project?** Read [docs/08-learn-the-project.pdf](docs/08-learn-the-project.pdf).
+- **No NVIDIA GPU?** Run it on Google Colab: [docs/09-google-colab.md](docs/09-google-colab.md), notebook in `notebooks/`.
 - **Results:** [docs/07-results-log.md](docs/07-results-log.md). **All documents:** [docs/README.md](docs/README.md).
 
 ## 1. Run it (this PC is already set up)
@@ -148,6 +149,7 @@ python bench\plots.py                              # figures -> bench\results\fi
 | `src/engine`, `src/loader`, `src/tokenizer`, `src/cpu`, `src/apps` | Generation loop, weight loading, tokenizer, CPU version, programs |
 | `tests`, `verify`, `bench` | Unit tests, PyTorch comparisons, benchmarks + results |
 | `tools` | Download, export and PDF scripts |
+| `notebooks` | Google Colab notebook |
 | `docs`, `report` | Decisions, plan, results, learning guide; LaTeX report (`report/main.pdf`; rebuild: `report/make_tables.py`, then `pdflatex main.tex` three times inside `report`) |
 | `models`, `cache`, `build`, `.venv` | Not in git (large or generated) |
 

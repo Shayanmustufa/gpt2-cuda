@@ -15,6 +15,7 @@ chat is not. Update them when a fact changes.
 | [07-results-log.md](07-results-log.md) | Measured performance: kernel micro-benchmarks, end-to-end GPU, OpenMP scaling | Current (Phase 6) |
 | [../report/main.tex](../report/main.tex) | Final report (tables generated from CSV by `report/make_tables.py`) | Done: `report/main.pdf` (8 pages) |
 | [08-learn-the-project.md](08-learn-the-project.md) | Short course: the model, the GPU ideas, every kernel, viva questions | Current |
+| [09-google-colab.md](09-google-colab.md) | Setup and inference on Google Colab (notebook: `notebooks/gpt2_colab.ipynb`) | Not yet run on Colab |
 
 **Project root:** `D:\PDC_PROJECT` (moved from `C:\Users\23K-0924\PDC_PROJECT` on 2026-11-17).
 

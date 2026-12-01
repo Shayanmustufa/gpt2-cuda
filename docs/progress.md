@@ -268,3 +268,9 @@ check script frees the HF model first, unused score buffer no longer allocated; 
 - README section 3: Ubuntu setup. Small portability fix so it can build with GCC: `cpu_ops.cpp` (noinline), `weights.cpp` (fseeko), OpenMP/AVX2 flags in
   `CMakeLists.txt`. **Not tested on Ubuntu** (the user asked for instructions only, nothing installed). Checked with MSYS2 GCC 16.2 on Windows: tokenizer test
   PASS, serial and OpenMP CPU programs build and run. Windows after the change: 294/294 kernel tests, tokenizer PASS, greedy check PASS (GPU and OpenMP CPU, Small).
+
+### 2026-12-01 — Google Colab guide and notebook
+- `docs/09-google-colab.md`, `notebooks/gpt2_colab.ipynb`. **Not run on Colab.** All code cells were run on this PC in a clean folder from a ZIP of commit
+  `1e15ad1` (fake Colab upload; token path not exercised): download, export, build, generation, 294 kernel tests, 3,200 sampler draws, tokenizer, greedy check: all PASS.
+  This also exercises the setup steps of README section 2 from a clean copy, except creating the virtual environment and `build.ps1`.
+- T4 target (`sm_75`) and the CUDA 13 template rule (`-static-global-template-stub=true`): both build; 294/294 kernel tests PASS (run on the RTX 4000 Ada).
