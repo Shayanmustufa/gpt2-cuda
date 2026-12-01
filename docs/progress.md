@@ -15,7 +15,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done · ⚠️ blocked
 | 6 | Optimization I + OpenMP | ✅ | 2026-11-19 |
 | 7 | Profiling + Optimization II | ✅ (FP16 stretch done, opt-in; CUDA Graphs skipped) | 2026-11-30 |
 | 8 | Benchmarks & scaling | ✅ | 2026-12-01 |
-| 9 | Report (demo script + slides dropped by the user) | 🟨 LaTeX written, PDF not compiled yet (no LaTeX compiler on this PC) | |
+| 9 | Report (demo script + slides dropped by the user) | ✅ `report/main.pdf`, 8 pages | |
 
 ## How to build & run
 ```powershell
@@ -255,3 +255,10 @@ check script frees the HF model first, unused score buffer no longer allocated; 
 - Fixed: `--prompt-file` fed a UTF-8 byte-order mark and the final line break to the model (`tests/test_prompt_file.py`); `env.ps1` left
   `ErrorActionPreference = Stop` in the user's shell.
 - `report/main.tex` + `report/make_tables.py`. Structure checked by script (environments, references, files); **not compiled**: no LaTeX compiler is installed.
+
+### 2026-12-01 — Phase 9 done: report compiled
+- The user installed MiKTeX; `report/main.pdf` compiles with no errors, undefined references or overfull lines. Every page was checked visually.
+- Review against the CSVs corrected two claims that were too favourable to us: PyTorch prefill is ahead at *every* length on Medium/Large/XL
+  (not only long prompts), and our generation lead is at *equal precision* (PyTorch FP16 is 4-20% faster than our FP32 on XL).
+- Also removed an unmeasured claim that the PyTorch loop is faster than `generate()`.
+- Not tested: the fresh-clone setup in README section 2.

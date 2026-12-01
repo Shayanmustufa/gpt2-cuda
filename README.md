@@ -91,12 +91,13 @@ python bench\plots.py                              # figures -> bench\results\fi
 | `src/engine`, `src/loader`, `src/tokenizer`, `src/cpu`, `src/apps` | Generation loop, weight loading, tokenizer, CPU version, programs |
 | `tests`, `verify`, `bench` | Unit tests, PyTorch comparisons, benchmarks + results |
 | `tools` | Download, export and PDF scripts |
-| `docs`, `report` | Decisions, plan, results, learning guide; LaTeX report |
+| `docs`, `report` | Decisions, plan, results, learning guide; LaTeX report (`report/main.pdf`; rebuild: `report/make_tables.py`, then `pdflatex main.tex` three times inside `report`) |
 | `models`, `cache`, `build`, `.venv` | Not in git (large or generated) |
 
 ## 6. Known limits
 - One prompt at a time, at most 1024 tokens in total.
-- We generate faster than PyTorch, but **PyTorch processes long prompts faster** (1.4-1.6x at 512 tokens in FP32, more in FP16).
+- At equal precision we generate faster than PyTorch, but **PyTorch processes prompts faster** on Medium, Large and XL, and on Small at 512 tokens
+  (1.4-1.6x at 512 tokens in FP32, more in FP16).
 - FP16 picks the same top token as PyTorch FP32 at least 99.7% of the time, but fails our strict per-layer limit, so FP32 is the default.
 
 ## 7. Problems

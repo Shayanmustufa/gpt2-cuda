@@ -314,7 +314,7 @@ was not changed. Cause:
 Method (`bench/run_benchmarks.py`, raw data `bench/results/final.csv`, 102 rows): prompts of 16/128/512 tokens, 128 greedy tokens,
 3 warm-up + 10 timed runs in one process (CPU: 1 + 3), medians. GPU and PyTorch runs pinned to the P-cores (PyTorch's best case: 5.3 ms on
 P-cores vs 11.7 ms on E-cores; ours 2.07–2.11 ms on either). GPU < 45 W before every run (max seen 37 W). PyTorch uses a plain loop with
-`logits_to_keep=1`, which is faster than `generate()`. An earlier run (2026-11-30) was discarded as too noisy.
+`logits_to_keep=1` (not compared with `generate()`). An earlier run (2026-11-30, 93 of 102 rows) was discarded as too noisy.
 
 **Correctness:** every FP32 configuration (GPU, CPU, cuBLAS, PyTorch SDPA) produced exactly the tokens of PyTorch eager FP32.
 FP16 differs in a few: small pytorch sdpa fp16 prompt 16 (differs at 123); small pytorch sdpa fp16 prompt 128 (differs at 62); small gpu fp16 prompt 128 (differs at 19); medium pytorch sdpa fp16 prompt 128 (differs at 10).
@@ -415,10 +415,10 @@ runs I also wrote documentation files and ran short status checks on this PC, so
 | xl | 239 | 178 | 294 | 97% | 267 |
 
 Reading:
-- **We generate faster than PyTorch at every size**, 2.4–3.0x on Small down to 1.1–1.2x on XL in FP32. Likely reason (consistent with the
+- **At equal precision we generate faster than PyTorch at every size** (PyTorch FP16 beats our FP32 on XL), 2.4–3.0x on Small down to 1.1–1.2x on XL in FP32. Likely reason (consistent with the
   P-core/E-core test and the bandwidth column, not separately proven): PyTorch's per-token launch overhead matters on small models, while large
   models are limited by memory bandwidth for everyone.
-- **PyTorch processes long prompts faster than we do:** 1.4–1.6x in FP32 at 512 tokens and 2.7–6.2x in FP16 (it computes in FP16; we only store FP16).
+- **PyTorch processes prompts faster than we do** (Medium/Large/XL at every length, Small at 512; we win on Small at 16 and 128 in FP32): 1.4–1.6x in FP32 at 512 tokens and 2.7–6.2x in FP16 (it computes in FP16; we only store FP16).
   Our GEMM is also behind cuBLAS (see `gpu cublas fp32`). We win prefill only on Small at 16 and 128 tokens.
 - **Very short prompts:** at 16 tokens our prefill is slower than the naive kernels' on Large (573 vs 668 tok/s) and XL (279 vs 354), and about equal on
   Medium (1,268 vs 1,303). Likely cause, not tested: the 128x128-tile GEMM was tuned at T >= 253 and wastes work on 16 rows. Choosing the kernel by

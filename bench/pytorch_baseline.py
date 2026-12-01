@@ -5,8 +5,8 @@ Owner: all members (F10)
 Same protocol and same definitions as our engine:
   prefill = prompt forward + pick first token + token on the host (time to first token)
   decode  = one token in, one token out, token on the host
-It uses a plain loop (no generate()) and logits_to_keep=1, which is FASTER for PyTorch than generate() with full logits, so the
-comparison does not handicap the baseline. Two attention implementations: "eager" (the reference used for correctness) and
+It uses a plain loop (no generate()) and logits_to_keep=1, so PyTorch does no work our engine skips
+(not compared with generate()). Two attention implementations: "eager" (the reference used for correctness) and
 "sdpa" (the library default, uses fused attention kernels).
 
 Called by run_benchmarks.py; prints one JSON line per run.

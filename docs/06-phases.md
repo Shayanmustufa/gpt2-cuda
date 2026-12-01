@@ -15,7 +15,7 @@ Status: ⬜ not started · 🟨 in progress · ✅ done
 | 6 | 6 | Optimization I: tiled GEMM, better GEMV, warp-shuffle reductions, cuBLAS switch; F8 OpenMP | Saad, Shayan | ✅ |
 | 7 | 7 | Profiling (Nsight) + Optimization II: fusion, fused attention; stretch: CUDA Graphs, FP16 | All | ✅ (stretch: FP16 done, fails the 1e-2 layer limit, opt-in; CUDA Graphs skipped) |
 | 8 | 8 | Benchmarks vs CPU / PyTorch; scaling across sizes; plots | All | ✅ |
-| 9 | 9 | LaTeX report (demo script and presentation dropped by the user, 2026-12-01) | All | 🟨 |
+| 9 | 9 | LaTeX report (demo script and presentation dropped by the user, 2026-12-01) | All | ✅ |
 
 ---
 
@@ -110,6 +110,6 @@ Status: ⬜ not started · 🟨 in progress · ✅ done
 **Acceptance:** complete CSVs + plots in `bench/results/`; key numbers summarized in `docs/07-results-log.md`.
 
 ## Phase 9 — Report & demo
-**Deliverables:** LaTeX report (`report/`), demo script, presentation outline, per-member sections.
+**Deliverables:** LaTeX report (`report/`). ~~Demo script, presentation outline~~ dropped by the user (2026-12-01); one shared report instead of per-member sections.
 
-**Acceptance:** report compiles; the demo runs from a fresh shell with one command.
+**Acceptance:** report compiles (no errors, no overfull lines).
