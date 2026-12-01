@@ -87,6 +87,11 @@ inline CliArgs parse_args(const std::vector<std::string>& args) {
             std::ifstream f(need(i), std::ios::binary);
             if (!f) throw std::invalid_argument("cannot read prompt file " + args[i]);
             a.prompt.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            // Windows editors and PowerShell 5 write a UTF-8 byte-order mark; it is not part of the prompt.
+            if (a.prompt.compare(0, 3, "\xEF\xBB\xBF") == 0) a.prompt.erase(0, 3);
+            // Same for the single line break text files end with ("...is\r\n" would change what the model predicts).
+            if (!a.prompt.empty() && a.prompt.back() == '\n') a.prompt.pop_back();
+            if (!a.prompt.empty() && a.prompt.back() == '\r') a.prompt.pop_back();
         } else if (k == "--ids") a.ids = parse_ids(need(i));
         else if (k == "--max-new") a.max_new = std::stoi(need(i));
         else if (k == "--greedy") a.sampling.greedy = true;

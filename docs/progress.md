@@ -14,8 +14,8 @@ Status: ⬜ not started · 🟨 in progress · ✅ done · ⚠️ blocked
 | 5 | F6 KV cache + generation, F7 sampling, CLI | ✅ | 2026-11-19 |
 | 6 | Optimization I + OpenMP | ✅ | 2026-11-19 |
 | 7 | Profiling + Optimization II | ✅ (FP16 stretch done, opt-in; CUDA Graphs skipped) | 2026-11-30 |
-| 8 | Benchmarks & scaling | ⬜ | |
-| 9 | Report & demo | ⬜ | |
+| 8 | Benchmarks & scaling | ✅ | 2026-12-01 |
+| 9 | Report (demo script + slides dropped by the user) | 🟨 LaTeX written, PDF not compiled yet (no LaTeX compiler on this PC) | |
 
 ## How to build & run
 ```powershell
@@ -234,3 +234,24 @@ check script frees the HF model first, unused score buffer no longer allocated; 
 (4) I overwrote `bench/results/e2e_gpu.csv` with a small-only run and restored it from the git index.
 
 **Git:** Phase 6 = `b4639d4`, Phase 7 + FP16 + Phase 8 scripts = `3e7292e`. Commit IDs changed on 2026-11-30 when the author email was replaced by the GitHub noreply address before the first push (trees identical). Remote: private GitHub repo `gpt2-cuda`.
+
+
+### 2026-12-01 — Phase 8 in progress
+- Done: `bench/run_benchmarks.py` (matrix, token check vs PyTorch, P-core pinning, interference guard), `bench/pytorch_baseline.py`, `bench/plots.py` (6 figures).
+- The 2026-11-30 run stopped at 93 of 102 rows when the session ended (missing: Medium CPU) and is **preliminary, not for the report**: 44 rows have
+  p90 > 1.10 x median, and our own GPU-bound decode varied ~20% between prompt lengths, so something else was using the GPU.
+- Preliminary picture, to be confirmed: we generate faster than PyTorch at every size (gap shrinks with size); PyTorch processes long prompts faster
+  than our engine, much faster with FP16.
+- Pinning matters: PyTorch Small decode is 5.3 ms on P-cores, 11.7 ms on E-cores; ours is 2.07-2.11 ms on either.
+- To do: full rerun on a quiet PC (needs ~12 GB free commit for XL), then figures, bandwidth analysis and results log section.
+
+### 2026-12-01 — Phase 8 complete
+- Full rerun on a quiet PC (Docker/WSL stopped with the user's permission): 102/102 rows, results and figures in `07-results-log.md` (Phase 8) and `bench/results/`.
+- `docs/08-learn-the-project.{md,pdf}`: course for the team; `tools/md_to_pdf.py` regenerates the PDF.
+- Not committed or pushed yet.
+
+### 2026-12-01 — README, two usability fixes, Phase 9 report written
+- `README.md`: how to run, options, setup, tests, problems. Every run command in it was executed in a fresh PowerShell except the fresh-clone setup (section 2).
+- Fixed: `--prompt-file` fed a UTF-8 byte-order mark and the final line break to the model (`tests/test_prompt_file.py`); `env.ps1` left
+  `ErrorActionPreference = Stop` in the user's shell.
+- `report/main.tex` + `report/make_tables.py`. Structure checked by script (environments, references, files); **not compiled**: no LaTeX compiler is installed.

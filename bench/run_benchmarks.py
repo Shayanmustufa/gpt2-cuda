@@ -10,6 +10,10 @@ so a fast-but-wrong configuration cannot enter the table unnoticed.
 CPU placement: on this hybrid CPU PyTorch decodes Small at 5.3 ms on P-cores but 11.7 ms on E-cores (Python launch overhead),
 depending on where Windows happens to run it; our engine is unaffected (2.07-2.11 ms). Everything is therefore pinned to the
 P-cores (logical CPUs 0-15), PyTorch's best case. Only the 28-thread OpenMP run uses all CPUs.
+Interference guard: before every configuration the script waits until the GPU draws < 45 W for 3 s (nothing else is using it; idle
+is ~12 W at 210 MHz and ~30 W just after a run, a busy GPU draws > 60 W) and checks free commit memory. nvidia-smi's utilization
+is NOT used: at idle clocks the desktop alone shows 25-40%. The power seen before the run and the free memory are stored with the row.
+After a run, p90/median > 1.10 is flagged in the `noisy` column. Rows are never re-run selectively: repeat a whole group.
 Results are appended per (model, backend) to bench/results/final.csv; re-running a configuration replaces its rows.
 
 Usage:  python bench/run_benchmarks.py --models small --groups gpu pytorch cpu
@@ -23,6 +27,7 @@ import json
 import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,7 +45,8 @@ GROUPS = {
     "cpu": [("cpu serial", []), ("cpu openmp 8", ["--threads", "8"]), ("cpu openmp 28", ["--threads", "28"])],
 }
 HEAD = ["driver", "model", "backend", "prompt_len", "cores", "timed_runs", "prefill_ms", "prefill_p90", "prefill_tok_s", "decode_ms",
-        "decode_p90", "decode_tok_s", "decode_gbs", "pct_of_302", "same_tokens"]
+        "decode_p90", "decode_tok_s", "decode_gbs", "pct_of_302", "same_tokens", "noisy",
+        "gpu_watts_before", "free_commit_gb"]
 
 
 P_CORES, ALL_CORES = (1 << 16) - 1, (1 << 28) - 1
@@ -53,6 +59,39 @@ def pin(mask: int) -> None:
     k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     if not k.SetProcessAffinityMask(k.GetCurrentProcess(), mask):
         raise OSError("SetProcessAffinityMask failed")
+
+
+NEED_GB = {"small": 2.5, "medium": 4.0, "large": 7.0, "xl": 12.0}  # PyTorch + its load-time copy; ours needs less
+
+
+def gpu_watts() -> float:
+    return float(subprocess.run(["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True).stdout.strip())
+
+
+def free_commit_gb() -> float:
+    class M(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+                    ("tpf", ctypes.c_ulonglong), ("apf", ctypes.c_ulonglong), ("tv", ctypes.c_ulonglong),
+                    ("av", ctypes.c_ulonglong), ("aev", ctypes.c_ulonglong)]
+    m = M()
+    m.len = ctypes.sizeof(M)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return m.apf / 2**30
+
+
+def wait_for_quiet(model: str, timeout_s: int = 300) -> tuple[float, float]:
+    free = free_commit_gb()
+    if free < NEED_GB[model]:
+        raise SystemExit(f"STOP: {free:.1f} GB free commit, {model} needs {NEED_GB[model]} GB. Close WSL/Docker and other programs.")
+    quiet, t0, last = 0, time.time(), 0.0
+    while quiet < 3:
+        last = gpu_watts()
+        quiet = quiet + 1 if last < 45 else 0
+        if time.time() - t0 > timeout_s:
+            raise SystemExit(f"STOP: the GPU stayed busy ({last:.0f} W) for {timeout_s} s; something else is using it.")
+        time.sleep(1)
+    return last, free
 
 
 def p90(v: list[float]) -> float:
@@ -87,6 +126,7 @@ def main() -> None:
     ap.add_argument("--models", nargs="*", default=list(CFG))
     ap.add_argument("--groups", nargs="*", default=list(GROUPS))
     ap.add_argument("--lens", nargs="*", type=int, default=LENS)
+    ap.add_argument("--resume", action="store_true", help="skip configurations already in final.csv (after an interruption)")
     a = ap.parse_args()
     driver = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True,
                             text=True).stdout.strip()
@@ -103,9 +143,13 @@ def main() -> None:
                 for backend, extra in GROUPS[g]:
                     if g == "cpu" and model not in ("small", "medium"):
                         continue  # decision Q26
+                    if a.resume and path.exists() and any(
+                            x[1:4] == [model, backend, str(plen)] for x in csv.reader(open(path, encoding="utf-8"))):
+                        continue
                     warm, timed = (1, 3) if g == "cpu" else (3, 10)
                     cores = "all" if backend == "cpu openmp 28" else "P"
                     pin(ALL_CORES if cores == "all" else P_CORES)
+                    busy, free = wait_for_quiet(model)
                     runs, toks = run(backend, extra, model, ids, warm, timed)
                     key = f"{model}/{plen}"
                     if backend == "pytorch eager fp32":
@@ -120,7 +164,8 @@ def main() -> None:
                     gb = decode_gbytes(model, plen + NEW / 2, 2.0 if "fp16" in backend else 4.0)
                     gbs = gb / (dm / 1e3)
                     row = [driver, model, backend, plen, cores, timed, f"{pm:.4f}", f"{p90(pre):.4f}", f"{plen * 1e3 / pm:.1f}",
-                           f"{dm:.4f}", f"{p90(dec):.4f}", f"{1e3 / dm:.2f}", f"{gbs:.1f}", f"{100 * gbs / PEAK_GBS:.1f}", same]
+                           f"{dm:.4f}", f"{p90(dec):.4f}", f"{1e3 / dm:.2f}", f"{gbs:.1f}", f"{100 * gbs / PEAK_GBS:.1f}", same,
+                           "yes" if p90(pre) > 1.1 * pm or p90(dec) > 1.1 * dm else "no", f"{busy:.0f}", f"{free:.1f}"]
                     print(f"| {model} | {backend} | {plen} | {pm:.2f} ({p90(pre):.2f}) | {dm:.3f} ({p90(dec):.3f}) | {1e3 / dm:.1f} | "
                           f"{gbs:.0f} | {same} |", flush=True)
                     old = list(csv.reader(open(path, encoding="utf-8"))) if path.exists() else [HEAD]

@@ -1,0 +1,275 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small,labelfont=bf}
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,keepspaces=true,frame=single,rulecolor=\color{black!25},
+  xleftmargin=4pt,xrightmargin=4pt,language=C++,commentstyle=\color{black!55},showstringspaces=false}
+\setlength{\emergencystretch}{2em}
+\input{generated/macros.tex}
+
+\title{\textbf{GPT-2 Transformer Inference Engine\\from Scratch in CUDA C++}\\[4pt]\large Final Project Report}
+\author{Saad Hussain (23K-0705) \and Syed Farhan Ali (23K-0862) \and Shayan Mustafa (23K-0924)}
+\date{Parallel and Distributed Computing --- Instructor: Dr.\ Ghufran\\[4pt]December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent We implemented an inference engine for OpenAI's GPT-2 in CUDA C++ without deep-learning frameworks. The tokenizer, every transformer
+layer, the key--value cache and the sampler are our own code, and all four model sizes (124M to 1558M parameters) run on one NVIDIA RTX 4000 Ada
+GPU. Intermediate results match PyTorch within fixed tolerances and greedy output is token-identical to Hugging Face GPT-2. After optimization,
+GPT-2 Small generates \SmallTok{} tokens/s in FP32, \SpeedCpu$\times$ one CPU thread and 2.8$\times$ PyTorch at a 128-token prompt; storing weights
+in FP16 raises this to \SmallTokHalf{} tokens/s. FP32 generation uses \BwPctSmall--\BwPctXl\% of the measured memory bandwidth at that prompt
+length. PyTorch remains faster than our engine at processing long prompts (1.4--1.6$\times$ in FP32 at 512 tokens), and our FP16 mode does not meet
+the strict per-layer tolerance we had set. We report both results in full.
+\end{abstract}
+
+\section{Introduction}
+Large language models spend most of their running time in inference: repeatedly predicting the next token. This is a useful workload for studying
+parallel computing because it contains two very different problems. Reading the prompt (\emph{prefill}) is dominated by matrix--matrix products and
+is limited by arithmetic. Generating text (\emph{decode}) handles one token at a time, uses every weight once per token, and is limited by memory
+bandwidth \cite{pope2023}. An optimization that helps one phase often does nothing for the other.
+
+The project goals, taken from our proposal, were to (i) implement every layer as our own GPU kernels, (ii) verify them against PyTorch, and (iii)
+measure the engine against serial and OpenMP CPU code and against PyTorch, for all four GPT-2 sizes. Table~\ref{tab:items} lists the functional items.
+
+\begin{table}[ht]
+\centering\small
+\caption{Functional items and planned responsibilities, as stated in the proposal.}\label{tab:items}
+\begin{tabularx}{\linewidth}{llX}
+\toprule
+Item & Planned owner & Content \\
+\midrule
+F1, F2, F9 & S. Farhan Ali & Weight export and loader; tokenizer; verification harness \\
+F3, F5, F6 & Saad Hussain & Matrix kernels and cuBLAS comparison; attention and softmax; KV cache and generation loop \\
+F4, F7, F8 & Shayan Mustafa & Element-wise and normalization kernels; GPU sampling; serial and OpenMP CPU baselines \\
+F10 & All & Benchmarking, profiling, report \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Background}
+\paragraph{GPT-2.} Each token becomes a vector of width $d$ (768 for Small, 1600 for XL) plus a position vector. The model then applies $L$ identical
+blocks, $x \leftarrow x + \mathrm{Attn}(\mathrm{LN}(x))$ and $x \leftarrow x + \mathrm{MLP}(\mathrm{LN}(x))$, followed by a final LayerNorm and a
+product with the (shared) embedding matrix that yields one score per vocabulary entry \cite{radford2019}. With queries $q$, keys $k$ and values $v$ per
+head \cite{vaswani2017},
+\begin{equation}
+  e_{tj}=\frac{q_t\cdot k_j}{\sqrt{64}},\qquad p_{tj}=\frac{e^{e_{tj}}}{\sum_{i\le t}e^{e_{ti}}},\qquad o_t=\sum_{j\le t}p_{tj}\,v_j .
+  \label{eq:attn}
+\end{equation}
+Because $k_j$ and $v_j$ of past tokens never change, they are stored in a \emph{KV cache}; each decode step processes only the newest token.
+
+\paragraph{A bandwidth ceiling.} One FP32 decode step of Small must read about 123.5 million weights (0.49\,GB). At the 302\,GB/s device-to-device
+bandwidth we measured with NVIDIA's \texttt{bandwidthTest}, this takes 1.6\,ms, so no FP32 kernel can generate much more than 600 tokens/s on this
+GPU. This estimate guided the optimization work and told us when to stop.
+
+\paragraph{Platform.} NVIDIA RTX 4000 Ada (48 SMs, 6144 cores, 20\,GB, 40\,MB L2, 360\,GB/s theoretical), Intel i7-14700 (8 performance + 12
+efficiency cores), 32\,GB RAM, Windows 11, CUDA 12.8 \cite{cuda}, MSVC 14.44, PyTorch 2.6. All final results use GPU driver 596.71.
+
+\section{Design and implementation}
+\subsection{Loading and tokenization (F1, F2)}
+A Python script exports the Hugging Face weights \cite{hf} to one binary file per model; the C++ loader checks the header and size and streams the file to the
+GPU through two pinned buffers, so that the disk fills one buffer while the other is being copied. The tied output matrix is transposed once on the
+GPU with a tiled shared-memory kernel, so every linear layer uses the same $C_{M\times N}=A_{M\times K}B_{K\times N}$ layout. Although the proposal
+planned to use \texttt{tiktoken}, the tokenizer is written fully in C++, including GPT-2's splitting rules; \texttt{tiktoken} is only the reference.
+
+\subsection{Matrix kernels (F3)}
+\textbf{GEMM} (prefill) was developed in four steps: (1) a naive kernel with one thread per output; (2) $32\times32$ shared-memory tiles, which load
+each input once per block \cite{hwu2022}; (3) register tiling, where one thread computes a small square of outputs; and (4) $8\times8$ register tiles with the $K$
+dimension cut into slices that run as separate blocks. Step~4 matters for matrices with few columns: the $3072\times768$ layer at 253 tokens produces
+only 12 blocks of $128\times128$ outputs for 48 SMs, and slicing $K$ supplies the missing parallelism. A second kernel adds the slices in a fixed order,
+which keeps results deterministic.
+
+\textbf{GEMV} (decode) has the same problem in a stronger form. The naive kernel uses one thread per output column, which is 768 threads, or 3 blocks,
+for a 768-column matrix. Our split-$K$ kernel divides the rows into slices as well (384 blocks for that layer) and reads 16 bytes per thread.
+Both use cuBLAS only as a selectable reference.
+
+\subsection{Element-wise kernels, LayerNorm and reductions (F4)}
+Embedding, bias, residual and GELU kernels are limited by memory, so consecutive threads touch consecutive addresses. LayerNorm uses one block per row
+and a two-pass mean and variance, because GPT-2 has a few very large channels that make the one-pass formula inaccurate. Reductions were first written
+as shared-memory trees and then as warp shuffles, which keep values in registers and need fewer barriers.
+
+\subsection{Attention (F5)}
+The first version used four kernels: cache update, scores, softmax by parallel reduction, and the weighted sum. The final version fuses the last three
+using the \emph{online softmax} \cite{milakov2018,dao2022}: each query keeps a running maximum $m$, sum $s$ and output $o$, so the $T\times T$ score
+matrix is never stored.
+\begin{lstlisting}[caption={Online softmax update for one key (simplified from \texttt{attention\_fused.cu}).}]
+const float e = warp_sum(q0 * k[lane] + q1 * k[lane + 32]) * scale;  // one score, all 32 lanes cooperate
+const float m_new = fmaxf(m, e);
+const float r = expf(m - m_new), p = expf(e - m_new);                // rescale the past, weight the new key
+s  = s  * r + p;
+o0 = o0 * r + p * v[lane];   o1 = o1 * r + p * v[lane + 32];         // each lane owns 2 of the 64 channels
+m  = m_new;
+\end{lstlisting}
+Partial states $(m,s,o)$ over different keys can be merged with the same formula. During decode the keys are therefore split over many blocks, which the
+earlier weighted-sum kernel could not do: for one token it ran 12 blocks with 32 useful threads each.
+
+\subsection{Generation and sampling (F6, F7)}
+Prefill processes all prompt tokens and fills the cache; each decode step processes one token. Data stay on the GPU, and only the 4-byte token id returns
+per step. Greedy sampling is a reduction. Top-$k$ uses an exact radix select on 64-bit keys that combine score and token id, so ties break exactly as on
+the CPU, followed by a prefix sum to draw from the distribution. Random numbers come from a seeded generator on the host.
+
+\subsection{CPU baselines (F8)}
+One source file gives both baselines. It uses cache-blocked loops that the compiler vectorizes; the OpenMP build parallelizes tiles, heads and rows. The
+baseline includes the KV cache so that the comparison is fair. Two effects were instructive. First, MSVC stopped vectorizing loops inside OpenMP regions,
+which made the first parallel build 4.8$\times$ slower on one thread until each task body became a separate function. Second, generation gets slower beyond
+about 8 threads: a token opens about 123 parallel regions, and an empty region costs 15\,\textmu s with 6 threads but 56\,\textmu s with 28, so up to 7\,ms per token.
+
+\section{Verification (F9)}
+Floating-point addition is not associative, so parallel code cannot be compared bit by bit. We fixed tolerances in advance: for per-layer results against
+PyTorch FP32, $|a-b|\le 10^{-3}+10^{-3}|b|+10^{-5}\max|b|$. The last term was added once during the project, after one of 259{,}072 values failed. That value was
+$-0.04$, the sum of 4096 terms that cancel almost completely, and the kernel's own error was the same size as PyTorch's.
+
+\begin{table}[ht]
+\centering\small
+\caption{Verification results of the final FP32 engine. ``Worst'' is the largest error as a fraction of the tolerance.}\label{tab:verify}
+\begin{tabularx}{\linewidth}{lX}
+\toprule
+Check & Result \\
+\midrule
+Tokenizer vs \texttt{tiktoken} & 105{,}102 texts (105{,}000 of them random): all identical \\
+Weight loading & Checksums of every tensor match; GPU copy bit-exact, all sizes \\
+Kernel unit tests (GPU vs CPU) & 294 of 294 pass; fused kernels bit-identical to separate ones \\
+Sampler (GPU vs CPU, same inputs) & 3200 of 3200 draws identical \\
+Layer by layer vs PyTorch & All 4 sizes, 5 prompts each pass; worst 3\% / 12\% / 1\% / 2\% (Small / Medium / Large / XL) \\
+Greedy generation vs Hugging Face & 20 of 20 runs token-identical (4 sizes, 5 prompts, 64 tokens) \\
+Top token on 4000 positions of English text & Identical to PyTorch at every position, all 4 sizes \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Fused kernels never create three intermediate tensors per block; these were checked on Small and Medium with fusion switched off. Sampling from the full
+vocabulary can differ between our CPU and GPU versions for the same seed, because logits differ by about $10^{-4}$ and can move a draw to a neighbouring token.
+
+\section{Optimization}
+Every step was measured rather than assumed. An early report of ours claimed 170 kernel launches per token and large idle gaps; profiling with Nsight Systems
+showed 256 launches and gaps of at most about 8\%. Table~\ref{tab:ncu} shows where a decode step spent its time before and after.
+
+\begin{table}[ht]
+\centering\small
+\caption{Nsight Compute, GPT-2 Small, one decode step (kernels with at least 3\% of the time). Replay distorts kernels that read data just written
+(\texttt{sum\_slices}, \texttt{bias\_add}); Nsight Systems confirmed the large ones.}\label{tab:ncu}
+\input{generated/ncu.tex}
+\end{table}
+
+The old weighted-sum kernel (\texttt{attn\_av}) took a quarter of the step while using 7\% of the memory bandwidth, which led to the fused attention. Fusing bias,
+GELU and residual into the kernel that produces each value reduced launches from 256 to 160. Table~\ref{tab:ablation} adds one change at a time.
+
+\begin{table}[ht]
+\centering\small
+\caption{Ablation: prefill (253 tokens) and decode-step time in ms, medians of 5 interleaved runs.}\label{tab:ablation}
+\resizebox{\linewidth}{!}{\input{generated/ablation.tex}}
+\end{table}
+
+\paragraph{FP16 storage.} Since FP32 decode is limited by bytes, we also store weights and the KV cache in FP16 while computing in FP32 (Table~\ref{tab:fp16}).
+On 4000 positions of English text the top token agrees with PyTorch FP32 at 99.775\%, 99.850\%, 100\% and 99.975\% of positions (Small to XL), above our 99\%
+criterion. \textbf{It does not meet our second criterion}, a per-layer error of $10^{-2}$, on 12 of the 20 model--prompt pairs. With FP16 weights alone, the engine matches
+PyTorch given the same rounded weights within the strict FP32 tolerance (Small and Medium), so these failures come mainly from the rounding itself. We did not relax the
+criterion, and FP32 remains the default.
+
+\begin{table}[ht]
+\centering\small
+\caption{FP16 storage, 253-token prompt, medians of 5 interleaved runs.}\label{tab:fp16}
+\input{generated/fp16.tex}
+\end{table}
+
+\section{Evaluation (F10)}
+\paragraph{Method.} Prompts of 16, 128 and 512 tokens, 128 greedy tokens, 3 warm-up and 10 timed runs in one process (CPU: 1 and 3); we report medians. PyTorch
+runs Hugging Face GPT-2 on the same GPU with its KV cache and a plain loop that computes only the last logits, which is faster than its \texttt{generate()}.
+On this hybrid CPU, PyTorch decodes Small in 5.3\,ms on performance cores but 11.7\,ms on efficiency cores, while our engine is unaffected, so GPU and PyTorch
+runs are pinned to the performance cores. Each run waits for an idle GPU. A first complete attempt was discarded because it was too noisy. In the final data
+\NoisyAll{} of 102 rows have a 90th percentile more than 10\% above the median (\NoisyTorch{} PyTorch, \NoisyCpu{} CPU, \NoisyGpu{} of our GPU rows); they are marked
+$^*$ and none was repeated selectively. Light work on the PC overlapped the CPU runs, so those are the least precise. Every FP32 configuration produced exactly
+the tokens of PyTorch; FP16 runs differed in 4 of 24 cases (1 ours, 3 PyTorch).
+
+\begin{table}[ht]
+\centering
+\caption{Generation (decode) speed, tokens/s.}\label{tab:decode}
+\resizebox{\linewidth}{!}{\input{generated/decode.tex}}
+\end{table}
+\begin{table}[ht]
+\centering
+\caption{Prompt processing (prefill) speed, tokens/s.}\label{tab:prefill}
+\resizebox{\linewidth}{!}{\input{generated/prefill.tex}}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.49\linewidth]{../bench/results/figures/fig1_decode.pdf}\hfill
+\includegraphics[width=.49\linewidth]{../bench/results/figures/fig3_bandwidth.pdf}
+\caption{Left: generation speed. Right: memory bandwidth used while generating (FP32), computed from the bytes a token must read.}\label{fig:decode}
+\end{figure}
+
+\paragraph{Generation.} Our engine is faster than PyTorch at every size and prompt length (Tables~\ref{tab:decode} and~\ref{tab:compare}). The lead is largest for Small and shrinks
+for XL. A likely reason, consistent with the core-pinning experiment and Figure~\ref{fig:decode} but not proven separately, is that launch overhead in Python dominates
+small models, whereas large models are limited by the same memory bandwidth for everyone. At a 128-token prompt, FP32 generation reaches \BwSmall{} to \BwXl\,GB/s,
+or \BwPctSmall{} to \BwPctXl\% of the measured peak. Our GEMV is on par with cuBLAS.
+
+\begin{table}[ht]
+\centering\small
+\caption{Comparison with PyTorch. Left: our generation speed divided by PyTorch's (FP32: the faster of eager and SDPA; FP16: SDPA). Right: PyTorch's (SDPA) prefill speed divided by ours.}\label{tab:compare}
+\resizebox{\linewidth}{!}{\input{generated/compare.tex}}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{../bench/results/figures/fig2_prefill.pdf}
+\caption{Prefill speed by prompt length. PyTorch overtakes our engine as the prompt grows; with cuBLAS in place of our GEMM we are close to PyTorch on Large and XL.}\label{fig:prefill}
+\end{figure}
+
+\paragraph{Prefill.} Here PyTorch wins for long prompts (Table~\ref{tab:compare}, Figure~\ref{fig:prefill}): 1.4--1.6$\times$ in FP32, and more in FP16, where it also
+computes in FP16 while we only store in FP16. Our GEMM is behind cuBLAS, the main remaining gap. Short prompts on large models are a second weakness: at 16 tokens the default is
+slower than our own naive kernels (Large \LargeShort{} vs \LargeShortNaive{} tokens/s, XL \XlShort{} vs \XlShortNaive). The likely cause, which we did not test, is
+that the $128\times128$ tiles were tuned at 253 tokens or more.
+
+\paragraph{CPU.} One CPU thread generates \SmallCpu{} tokens/s (Small, 128-token prompt); the GPU is \SpeedCpu$\times$ faster in FP32 and \SpeedCpuHalf$\times$ with FP16 storage.
+OpenMP speeds up prefill by 5--6$\times$ on 28 threads at 128--512 tokens, but generation by only about 2$\times$ with 8 threads and less with 28 (Table~\ref{tab:decode}). An earlier scaling study without pinning showed the same shape, with up to 8$\times$ for prefill (Figure~\ref{fig:cpu}).
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.5\linewidth]{../bench/results/figures/fig5_openmp.pdf}\hfill
+\includegraphics[width=.47\linewidth]{../bench/results/figures/fig4_all_backends.pdf}
+\caption{Left: OpenMP scaling (measured in an earlier session, threads not pinned). Right: all backends on Small, generating.}\label{fig:cpu}
+\end{figure}
+
+\section{Limitations and future work}
+The engine handles one prompt at a time and at most 1024 tokens. The tile sizes are tuned for GPT-2 on one GPU. The prefill GEMM is the main target: overlapping
+loads with computation, choosing the kernel by prompt length, and computing in FP16. CUDA Graphs were skipped because the measured gaps bound their benefit to
+roughly 7\% on Small. Nsight Compute data were not collected for XL because profiling it exhausted the machine's memory. The explanation for the FP16 cache error (rounding
+is discontinuous, so tiny differences can flip a value) fits the data but was not tested directly. Opening one OpenMP region per token instead of 123 should
+improve the CPU baseline.
+
+\section{Conclusion}
+We built a complete GPT-2 inference engine whose output matches PyTorch, and made its generation phase faster than PyTorch at all four sizes by identifying, with
+profiling, which resource limits each kernel. The main lessons were that decode is a memory-bandwidth problem and prefill a compute problem; that many kernels were
+slow because too little parallel work was launched, not because the arithmetic was slow; and that measuring carefully (warm-up, caches, drivers, core placement) changed
+our conclusions more than once.
+
+\section*{Use of AI tools}
+The source code, tests, benchmark scripts, documentation and the text of this report were produced with the assistance of an AI coding assistant (Claude Code, Anthropic), directed by the group.
+The design of Karpathy's llm.c \cite{karpathy} was used as a reference; its code was not copied. Table~\ref{tab:items} states the responsibilities planned in the proposal.
+
+\begin{thebibliography}{9}\small
+\bibitem{vaswani2017} A.~Vaswani et al., ``Attention Is All You Need,'' \emph{NeurIPS}, 2017.
+\bibitem{radford2019} A.~Radford et al., ``Language Models are Unsupervised Multitask Learners,'' OpenAI, 2019.
+\bibitem{hwu2022} W.~Hwu, D.~Kirk, I.~El Hajj, \emph{Programming Massively Parallel Processors}, 4th ed., Morgan Kaufmann, 2022.
+\bibitem{cuda} NVIDIA, \emph{CUDA C++ Programming Guide}. \url{https://docs.nvidia.com/cuda/cuda-c-programming-guide/}
+\bibitem{pope2023} R.~Pope et al., ``Efficiently Scaling Transformer Inference,'' \emph{MLSys}, 2023.
+\bibitem{hf} Hugging Face, GPT-2 model card. \url{https://huggingface.co/openai-community/gpt2}
+\bibitem{karpathy} A.~Karpathy, \emph{llm.c}. \url{https://github.com/karpathy/llm.c}
+\bibitem{milakov2018} M.~Milakov, N.~Gimelshein, ``Online normalizer calculation for softmax,'' arXiv:1805.02867, 2018.
+\bibitem{dao2022} T.~Dao et al., ``FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,'' \emph{NeurIPS}, 2022.
+\end{thebibliography}
+
+\end{document}

@@ -7,6 +7,7 @@
 #   * points Hugging Face / pip caches at D:\PDC_PROJECT\cache
 # It is idempotent: running it twice does nothing the second time.
 
+$savedErrorAction = $ErrorActionPreference  # restored at the end: this file is dot-sourced into the user's shell
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = $PSScriptRoot
 $CudaRoot    = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8'
@@ -40,3 +41,4 @@ $env:PIP_CACHE_DIR = "$ProjectRoot\cache\pip"
 $env:PYTHONUTF8    = '1'
 
 Write-Host "env: MSVC $env:VCToolsVersion | CUDA $CudaRoot | venv $ProjectRoot\.venv" -ForegroundColor DarkGray
+$ErrorActionPreference = $savedErrorAction

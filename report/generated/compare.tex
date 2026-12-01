@@ -1,0 +1,12 @@
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{Generation: ours / PyTorch} & \multicolumn{2}{c}{Prefill, 512 tokens: PyTorch / ours} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Model & FP32 (16 / 128 / 512) & FP16 (16 / 128 / 512) & FP32 & FP16 \\
+\midrule
+Small & 3.00 / 2.76 / 2.44 & 3.64 / 3.76 / 3.63 & 1.49 & 2.70 \\
+Medium & 1.97 / 1.71 / 1.75 & 3.00 / 2.92 / 3.06 & 1.58 & 4.50 \\
+Large & 1.28 / 1.27 / 1.44 & 2.30 / 2.25 / 2.05 & 1.36 & 5.72 \\
+XL & 1.14 / 1.22 / 1.14 & 1.75 / 1.73 / 1.52 & 1.52 & 6.23 \\
+\bottomrule
+\end{tabular}

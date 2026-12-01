@@ -1,0 +1,12 @@
+\begin{tabular}{lrrrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{Small} & \multicolumn{2}{c}{Medium} & \multicolumn{2}{c}{Large} & \multicolumn{2}{c}{XL} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+ms & prefill & step & prefill & step & prefill & step & prefill & step \\
+\midrule
+Phase 6: register-tiled GEMM, split-K GEMV & 19.7 & 3.24 & 58.8 & 7.95 & 115.4 & 14.90 & 230.9 & 26.93 \\
++ fused attention & 16.8 & 2.30 & 49.2 & 6.11 & 101.9 & 12.44 & 205.1 & 23.34 \\
++ fused bias/GELU/residual & 13.5 & 2.14 & 46.3 & 5.81 & 90.8 & 11.79 & 198.8 & 22.59 \\
++ K-sliced $8\times8$ GEMM (default) & 9.7 & 2.13 & 28.3 & 5.73 & 58.6 & 11.76 & 127.4 & 22.58 \\
+\bottomrule
+\end{tabular}

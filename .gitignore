@@ -2,6 +2,7 @@
 models/
 cache/
 tools/installers/
+tools/tectonic/
 .venv/
 
 # Build output
@@ -31,3 +32,10 @@ __pycache__/
 .vscode/
 *.swp
 Thumbs.db
+
+# LaTeX build files
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.synctex.gz

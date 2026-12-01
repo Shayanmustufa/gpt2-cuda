@@ -13,6 +13,8 @@ chat is not. Update them when a fact changes.
 | [06-phases.md](06-phases.md) | Phase breakdown with acceptance criteria | **Approved 2026-11-17** |
 | [progress.md](progress.md) | **Live implementation progress** — phase status + dated log | Current |
 | [07-results-log.md](07-results-log.md) | Measured performance: kernel micro-benchmarks, end-to-end GPU, OpenMP scaling | Current (Phase 6) |
+| [../report/main.tex](../report/main.tex) | Final report (tables generated from CSV by `report/make_tables.py`) | PDF pending |
+| [08-learn-the-project.md](08-learn-the-project.md) | Short course: the model, the GPU ideas, every kernel, viva questions | Current |
 
 **Project root:** `D:\PDC_PROJECT` (moved from `C:\Users\23K-0924\PDC_PROJECT` on 2026-11-17).
 

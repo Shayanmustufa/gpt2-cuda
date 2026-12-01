@@ -306,3 +306,124 @@ was not changed. Cause:
 - *With the FP16 KV cache* the strict comparison does not pass (my first "decisive" test was flawed): rounding K/V is discontinuous, so
   FP32 noise can flip a value to the neighbouring FP16 number (0.016 apart near 20). That explanation fits but was not tested directly;
   the FP16-cache attention kernel itself matches the CPU reference on identical inputs (unit tests).
+
+---
+
+## Phase 8 — Final benchmarks (2026-12-01, driver 596.71)
+
+Method (`bench/run_benchmarks.py`, raw data `bench/results/final.csv`, 102 rows): prompts of 16/128/512 tokens, 128 greedy tokens,
+3 warm-up + 10 timed runs in one process (CPU: 1 + 3), medians. GPU and PyTorch runs pinned to the P-cores (PyTorch's best case: 5.3 ms on
+P-cores vs 11.7 ms on E-cores; ours 2.07–2.11 ms on either). GPU < 45 W before every run (max seen 37 W). PyTorch uses a plain loop with
+`logits_to_keep=1`, which is faster than `generate()`. An earlier run (2026-11-30) was discarded as too noisy.
+
+**Correctness:** every FP32 configuration (GPU, CPU, cuBLAS, PyTorch SDPA) produced exactly the tokens of PyTorch eager FP32.
+FP16 differs in a few: small pytorch sdpa fp16 prompt 16 (differs at 123); small pytorch sdpa fp16 prompt 128 (differs at 62); small gpu fp16 prompt 128 (differs at 19); medium pytorch sdpa fp16 prompt 128 (differs at 10).
+
+**Noise:** 22 of 102 rows have p90 > 1.10 × median (gpu 2/48, pytorch 15/36, cpu 5/18), marked `*`. None was rerun selectively. During the CPU
+runs I also wrote documentation files and ran short status checks on this PC, so treat the CPU rows as the least precise.
+
+### 8.1 Generation (decode), tokens/s by prompt length
+| Model | Backend | 16 | 128 | 512 |
+|---|---|---|---|---|
+| small | pytorch eager fp32 | 145.8 | 146.4 | 147.5 |
+| small | pytorch sdpa fp32 | 160.0 \* | 172.2 | 184.5 |
+| small | pytorch sdpa fp16 | 179.9 | 178.2 | 182.5 |
+| small | gpu naive (Phase 5) | 225.8 | 209.0 | 170.0 |
+| small | gpu default fp32 | 479.7 | 474.8 | 449.6 |
+| small | gpu fp16 | 654.5 | 670.2 | 662.2 |
+| small | gpu cublas fp32 | 466.2 | 464.5 | 428.7 |
+| small | cpu serial | 32.0 | 31.9 | 26.0 |
+| small | cpu openmp 8 | 78.0 \* | 60.7 | 68.3 \* |
+| small | cpu openmp 28 | 42.6 | 37.6 | 29.9 |
+| medium | pytorch eager fp32 | 83.5 | 83.4 | 83.1 \* |
+| medium | pytorch sdpa fp32 | 88.7 | 107.0 | 100.7 |
+| medium | pytorch sdpa fp16 | 100.3 | 102.2 | 96.3 \* |
+| medium | gpu naive (Phase 5) | 93.0 | 91.4 | 74.8 |
+| medium | gpu default fp32 | 174.5 | 183.3 | 176.0 |
+| medium | gpu fp16 | 301.1 | 298.8 | 295.0 |
+| medium | gpu cublas fp32 | 172.4 | 171.3 | 172.5 |
+| medium | cpu serial | 11.2 | 12.1 | 10.5 |
+| medium | cpu openmp 8 | 22.9 \* | 23.4 | 18.8 |
+| medium | cpu openmp 28 | 13.6 | 15.3 | 12.7 |
+| large | pytorch eager fp32 | 51.4 \* | 55.6 | 60.0 |
+| large | pytorch sdpa fp32 | 67.8 \* | 67.5 | 56.8 \* |
+| large | pytorch sdpa fp16 | 64.5 | 65.5 | 73.3 |
+| large | gpu naive (Phase 5) | 50.0 | 48.5 | 42.5 |
+| large | gpu default fp32 | 86.9 | 85.7 | 86.4 |
+| large | gpu fp16 | 148.4 | 147.6 | 150.5 |
+| large | gpu cublas fp32 | 85.6 | 84.2 | 84.7 |
+| xl | pytorch eager fp32 | 38.8 | 38.0 | 37.7 |
+| xl | pytorch sdpa fp32 | 39.1 | 37.8 | 33.3 |
+| xl | pytorch sdpa fp16 | 46.2 | 48.7 | 51.5 |
+| xl | gpu naive (Phase 5) | 29.1 | 28.1 | 25.1 |
+| xl | gpu default fp32 | 44.5 | 46.3 | 43.0 |
+| xl | gpu fp16 | 80.7 | 84.2 | 78.2 |
+| xl | gpu cublas fp32 | 43.7 | 45.6 | 42.1 |
+
+### 8.2 Prompt processing (prefill), tokens/s by prompt length
+| Model | Backend | 16 | 128 | 512 |
+|---|---|---|---|---|
+| small | pytorch eager fp32 | 2,054 \* | 16,428 \* | 44,204 |
+| small | pytorch sdpa fp32 | 2,467 \* | 20,189 | 49,195 |
+| small | pytorch sdpa fp16 | 2,517 \* | 20,042 \* | 89,962 \* |
+| small | gpu naive (Phase 5) | 3,412 | 7,701 | 7,273 |
+| small | gpu default fp32 | 4,158 | 26,909 | 32,997 |
+| small | gpu fp16 | 4,501 | 29,023 | 33,258 |
+| small | gpu cublas fp32 | 6,731 \* | 36,468 \* | 41,829 |
+| small | cpu serial | 152.6 | 242.3 | 213.4 |
+| small | cpu openmp 8 | 413.0 \* | 1,143 | 1,533 |
+| small | cpu openmp 28 | 304.4 | 1,289 \* | 1,276 |
+| medium | pytorch eager fp32 | 1,150 | 10,343 | 13,320 |
+| medium | pytorch sdpa fp32 | 1,348 \* | 12,194 \* | 15,541 |
+| medium | pytorch sdpa fp16 | 1,403 | 12,442 | 45,141 \* |
+| medium | gpu naive (Phase 5) | 1,303 | 2,438 | 2,287 |
+| medium | gpu default fp32 | 1,268 | 8,754 | 9,843 |
+| medium | gpu fp16 | 1,343 | 8,942 | 10,021 |
+| medium | gpu cublas fp32 | 2,542 | 13,335 | 13,990 |
+| medium | cpu serial | 38.4 | 55.4 | 57.5 |
+| medium | cpu openmp 8 | 120.5 | 291.8 \* | 321.3 |
+| medium | cpu openmp 28 | 81.1 | 311.3 | 361.3 |
+| large | pytorch eager fp32 | 687.5 \* | 5,484 | 5,709 |
+| large | pytorch sdpa fp32 | 1,028 \* | 5,831 | 6,509 |
+| large | pytorch sdpa fp16 | 937.5 \* | 7,344 | 27,615 |
+| large | gpu naive (Phase 5) | 668.0 | 1,022 | 1,026 |
+| large | gpu default fp32 | 572.8 | 3,950 | 4,769 |
+| large | gpu fp16 | 592.9 | 4,055 | 4,825 |
+| large | gpu cublas fp32 | 1,213 | 5,699 | 6,429 |
+| xl | pytorch eager fp32 | 558.4 | 2,837 | 2,951 |
+| xl | pytorch sdpa fp32 | 569.4 | 2,933 | 3,257 |
+| xl | pytorch sdpa fp16 | 737.5 | 5,146 \* | 13,794 |
+| xl | gpu naive (Phase 5) | 353.7 | 497.3 | 477.8 |
+| xl | gpu default fp32 | 279.3 | 2,012 | 2,147 |
+| xl | gpu fp16 | 284.6 | 2,082 | 2,213 |
+| xl | gpu cublas fp32 | 645.4 | 3,047 | 3,083 |
+
+### 8.3 Compared with PyTorch
+| Model | Decode: ours FP32 / best PyTorch FP32 (16, 128, 512) | Decode: ours FP16 / PyTorch FP16 | Prefill 512: PyTorch SDPA FP32 / ours FP32 | Prefill 512: PyTorch FP16 / ours FP16 |
+|---|---|---|---|---|
+| small | 3.00x, 2.76x, 2.44x | 3.64x, 3.76x, 3.63x | 1.49x | 2.70x |
+| medium | 1.97x, 1.71x, 1.75x | 3.00x, 2.92x, 3.06x | 1.58x | 4.50x |
+| large | 1.28x, 1.27x, 1.44x | 2.30x, 2.25x, 2.05x | 1.36x | 5.72x |
+| xl | 1.14x, 1.22x, 1.14x | 1.75x, 1.73x, 1.52x | 1.52x | 6.23x |
+
+### 8.4 Bandwidth while generating, GB/s (128-token prompt; analytic: bytes a token must read ÷ step time)
+| Model | PyTorch SDPA | ours naive (Phase 5) | ours default | % of 302 GB/s | ours FP16 |
+|---|---|---|---|---|---|
+| small | 88 | 106 | 242 | 80% | 171 |
+| medium | 156 | 133 | 266 | 88% | 217 |
+| large | 213 | 153 | 271 | 90% | 233 |
+| xl | 239 | 178 | 294 | 97% | 267 |
+
+Reading:
+- **We generate faster than PyTorch at every size**, 2.4–3.0x on Small down to 1.1–1.2x on XL in FP32. Likely reason (consistent with the
+  P-core/E-core test and the bandwidth column, not separately proven): PyTorch's per-token launch overhead matters on small models, while large
+  models are limited by memory bandwidth for everyone.
+- **PyTorch processes long prompts faster than we do:** 1.4–1.6x in FP32 at 512 tokens and 2.7–6.2x in FP16 (it computes in FP16; we only store FP16).
+  Our GEMM is also behind cuBLAS (see `gpu cublas fp32`). We win prefill only on Small at 16 and 128 tokens.
+- **Very short prompts:** at 16 tokens our prefill is slower than the naive kernels' on Large (573 vs 668 tok/s) and XL (279 vs 354), and about equal on
+  Medium (1,268 vs 1,303). Likely cause, not tested: the 128x128-tile GEMM was tuned at T >= 253 and wastes work on 16 rows. Choosing the kernel by
+  prompt length might fix it; not done.
+- **Our own GEMV is on par with cuBLAS** for generation; FP32 decode uses 79–97% of the measured memory bandwidth.
+- **CPU:** one thread 32 tok/s (Small, 128), so GPU FP32 is 14.9x and FP16 21x faster; the best OpenMP setting is 8 threads for generating.
+
+Figures: `bench/results/figures/fig1..fig6` (PNG + PDF), drawn by `bench/plots.py`.
