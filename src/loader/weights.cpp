@@ -22,9 +22,15 @@ constexpr LayerTensor kLayerTensors[] = {
 };
 
 int64_t file_size(std::FILE* f) {
+#ifdef _WIN32
     _fseeki64(f, 0, SEEK_END);
     int64_t size = _ftelli64(f);
     _fseeki64(f, 0, SEEK_SET);
+#else
+    fseeko(f, 0, SEEK_END);
+    int64_t size = static_cast<int64_t>(ftello(f));
+    fseeko(f, 0, SEEK_SET);
+#endif
     return size;
 }
 

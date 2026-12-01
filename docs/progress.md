@@ -262,3 +262,9 @@ check script frees the HF model first, unused score buffer no longer allocated; 
   (not only long prompts), and our generation lead is at *equal precision* (PyTorch FP16 is 4-20% faster than our FP32 on XL).
 - Also removed an unmeasured claim that the PyTorch loop is faster than `generate()`.
 - Not tested: the fresh-clone setup in README section 2.
+
+### 2026-12-01 — Ubuntu instructions, university name
+- University (FAST NUCES Karachi) added to the report and README.
+- README section 3: Ubuntu setup. Small portability fix so it can build with GCC: `cpu_ops.cpp` (noinline), `weights.cpp` (fseeko), OpenMP/AVX2 flags in
+  `CMakeLists.txt`. **Not tested on Ubuntu** (the user asked for instructions only, nothing installed). Checked with MSYS2 GCC 16.2 on Windows: tokenizer test
+  PASS, serial and OpenMP CPU programs build and run. Windows after the change: 294/294 kernel tests, tokenizer PASS, greedy check PASS (GPU and OpenMP CPU, Small).

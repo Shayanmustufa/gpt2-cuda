@@ -1,5 +1,5 @@
 # GPT-2 inference engine from scratch in CUDA C++ — top-level build.
-# Build with .\build.ps1 (sets up MSVC 14.44 + CUDA 12.8 and runs CMake + Ninja).
+# Windows: .\build.ps1 (sets up MSVC 14.44 + CUDA 12.8 and runs CMake + Ninja). Ubuntu: see README.md section 3.
 cmake_minimum_required(VERSION 3.26)
 # Must be set BEFORE project(): enabling CUDA otherwise picks nvcc's default (sm_52).
 set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "RTX 4000 Ada = sm_89")
@@ -24,6 +24,11 @@ if(MSVC)
     "$<$<COMPILE_LANGUAGE:CXX>:/W3;/utf-8;/fp:precise;/arch:AVX2;/permissive->"
     "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>")
   add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
+  set(GPT2_OPENMP_FLAGS /openmp:llvm)
+else()
+  # GCC: same intent as above (AVX2, no fused multiply-add contraction, so results stay deterministic).
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-mavx2;-ffp-contract=off>")
+  set(GPT2_OPENMP_FLAGS -fopenmp)
 endif()
 # CUDA: keep IEEE-accurate math (no --use_fast_math) so results can be compared with PyTorch.
 add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>")
@@ -87,14 +92,17 @@ target_link_libraries(test_sampling PRIVATE gpt2_kernels gpt2_cpu_serial)
 add_executable(bench_kernels bench/bench_kernels.cu)
 target_link_libraries(bench_kernels PRIVATE gpt2_kernels)
 
-# OpenMP CPU baseline: the SAME sources as gpt2_cpu_serial, compiled with /openmp:llvm (decision Q24).
+# OpenMP CPU baseline: the SAME sources as gpt2_cpu_serial, compiled with OpenMP (MSVC: /openmp:llvm, decision Q24).
 add_library(gpt2_cpu_omp_lib STATIC ${CPU_MODEL_SOURCES})
-target_compile_options(gpt2_cpu_omp_lib PRIVATE /openmp:llvm)
+target_compile_options(gpt2_cpu_omp_lib PRIVATE ${GPT2_OPENMP_FLAGS})
 target_link_libraries(gpt2_cpu_omp_lib PUBLIC gpt2_engine)
 
 add_executable(gpt2_cpu_omp src/apps/gpt2_cpu_main.cpp)
-target_compile_options(gpt2_cpu_omp PRIVATE /openmp:llvm)
+target_compile_options(gpt2_cpu_omp PRIVATE ${GPT2_OPENMP_FLAGS})
 target_link_libraries(gpt2_cpu_omp PRIVATE gpt2_cpu_omp_lib)
+if(NOT MSVC)
+  target_link_options(gpt2_cpu_omp PRIVATE -fopenmp)  # links libgomp
+endif()
 
 # GPU engine (Saad F6): the whole forward pass on the GPU (Phase 4: no CPU code involved any more).
 add_library(gpt2_gpu_engine STATIC src/engine/gpu_model.cu)

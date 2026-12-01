@@ -2,6 +2,7 @@
 // Unit tests: every GPU kernel vs the CPU reference implementation (src/cpu/cpu_ops.cpp) on random inputs.
 // Tolerances (decision Q10): element-wise atol 1e-5 / rtol 1.3e-6; matmul & reductions atol 1e-4 / rtol 1e-4.
 // Shapes: real GPT-2 shapes (Small + XL widths) plus odd sizes that are not multiples of the block sizes.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
